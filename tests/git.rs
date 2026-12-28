@@ -727,3 +727,26 @@ fn a_directory_replaced_by_an_ignored_link_is_not_written_through() {
     let text = fs::read_to_string(outside.path().join("a.sql")).unwrap();
     assert_eq!(text, "b\n");
 }
+
+#[test]
+fn the_readme_example_prints_what_it_says() {
+    let readme = fs::read_to_string("README.md").unwrap();
+    let section = readme.split("### Changes in several files").nth(1).unwrap();
+    let block = |kind: &str| {
+        let text = section.split(&format!("```{kind}\n")).nth(1).unwrap();
+        text.split("```").next().unwrap()
+    };
+    let dir = edited_models();
+    let programs = Path::new(env!("CARGO_BIN_EXE_hunkblame")).parent().unwrap();
+    let path = format!("{}:{}", programs.display(), std::env::var("PATH").unwrap());
+    let mut shell = command("sh", dir.path());
+    let out = shell.args(["-c", block("sh")]).env("PATH", path);
+    let out = out.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        block("text"),
+        "{stderr}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+}

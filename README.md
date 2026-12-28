@@ -1,7 +1,7 @@
 # hunkblame
 
-You changed four places in a query, and some rows came out
-different. Which edit did what?
+Someone changed four places in a query, and some rows came out different.
+Which edit did what?
 
 `hunkblame` reruns the script with each edit switched on and off, then writes
 the cause next to every changed row: one edit, several edits that only work
@@ -87,7 +87,7 @@ macOS and Linux. Commands run through `sh`.
 
 ## Use it on your own script
 
-Compare with the version on `main`:
+Compare one file with its version on `main`:
 
 ```sh
 hunkblame <(git show main:q.sql) q.sql --key id --run 'psql -X --csv -f {file}'
@@ -97,8 +97,56 @@ hunkblame <(git show main:q.sql) q.sql --key id --run 'psql -X --csv -f {file}'
 the current directory, so relative data paths keep working. A Python script
 that imports a module next to it needs `PYTHONPATH=. python3 {file}`.
 
+### Changes in several files
+
+With `--git`, the edits are everything that changed since your branch left
+`main`, uncommitted and new files included. `--git HEAD` takes only uncommitted
+work.
+
+```sh
+hunkblame --git main --key id --run \
+  'cat models/stg_orders.sql models/fct_orders.sql | sqlite3 -csv -header shop.db'
+```
+
+```text
+3 changes, 2 edits, 6 runs
+
+because of #1 (1 key)
+  #1 models/fct_orders.sql:3
+    - where amount > 0
+    + where amount >= 0
+  id=2  added (1 row)
+
+because of #2 (1 key)
+  #2 models/stg_orders.sql:4
+    - where status = 'paid';
+    + where status in ('paid', 'settled');
+  id=3  added (1 row)
+
+needs all of: #1 and #2 (1 key)
+  #1 models/fct_orders.sql:3
+    - where amount > 0
+    + where amount >= 0
+  #2 models/stg_orders.sql:4
+    - where status = 'paid';
+    + where status in ('paid', 'settled');
+  id=5  added (1 row)
+```
+
+Each run gets its own copy of the working directory, without `.git`. Use
+relative paths in the command: an absolute path still leads to your own files.
+Let git ignore your database; otherwise it counts as a new file, and the old
+version runs without it. Leave the files alone while it runs.
+
+Paths after the revision limit what counts as an edit, as in
+`--git main models/ ':!models/old'`. All other files stay as they are now in
+every run.
+
+### Options
+
 | Option | Meaning |
 |---|---|
+| `--git REV [PATH]...` | Take the edits from git instead of two files. |
 | `--key id[,col]` | Columns that identify a row. Several rows may share a key. |
 | `--run CMD` | Shell command that prints CSV with a header line. |
 | `--json` | The full report as JSON. |
