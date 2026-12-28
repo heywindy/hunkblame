@@ -1,5 +1,6 @@
 //! Takes the edits from git, and gives each run its own copy of the working directory.
 
+use crate::guard::Guard;
 use crate::hunks::{Patch, Versions};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -289,9 +290,8 @@ impl Repo {
             paths.push(root.clone());
         }
 
-        let temporary = tempfile::Builder::new().prefix("hunkblame-").tempdir();
-        let temporary = temporary.map_err(io)?;
-        let scratch = temporary.path().canonicalize().map_err(io)?;
+        let temporary = Guard::new().map_err(io)?;
+        let scratch = temporary.dir.canonicalize().map_err(io)?;
         let (index, base_index) = (scratch.join("index"), scratch.join("base-index"));
         copy_index(&index)?;
         let mut changed = changed(&base, &index, &paths, &root)?;
@@ -334,12 +334,15 @@ impl Repo {
 
     /// Copies the working directory to the empty directory `dir` and puts the
     /// version with the edits in `set` in place. Returns the directory in it
-    /// that matches the current one.
-    pub fn put(&self, patch: &Patch, set: u64, dir: &Path) -> io::Result<PathBuf> {
+    /// that matches the current one, or why there can be no such version.
+    pub fn put(&self, patch: &Patch, set: u64, dir: &Path) -> io::Result<Result<PathBuf, String>> {
         let dir = dir.canonicalize()?;
-        self.copy(&dir)?;
         let files = patch.paths().enumerate();
         let files: Vec<_> = files.map(|(i, path)| (path, patch.apply(i, set))).collect();
+        if let Some(path) = clash(&files) {
+            return Ok(Err(format!("{path} would be a file and a directory")));
+        }
+        self.copy(&dir)?;
         for (path, _) in files.iter().filter(|(_, text)| text.is_none()) {
             remove(&dir, path)?;
         }
@@ -350,7 +353,7 @@ impl Repo {
         }
         let inside = dir.join(&self.inside);
         fs::create_dir_all(&inside)?;
-        Ok(inside)
+        Ok(Ok(inside))
     }
 
     /// Copies everything but `.git`, sockets and pipes to `dir`. The directory
@@ -430,6 +433,19 @@ impl Repo {
             None => Ok(()),
         }
     }
+}
+
+/// A file with other files below it, which can happen when an edit puts a
+/// directory in the place of a file and only some of the edits are made.
+fn clash<'a>(files: &[(&'a str, Option<Vec<u8>>)]) -> Option<&'a str> {
+    let there = files.iter().filter(|(_, text)| text.is_some());
+    let mut there = there.map(|(path, _)| *path);
+    let below = |path: &str, dir: &str| {
+        let rest = path.strip_prefix(dir);
+        rest.is_some_and(|rest| rest.starts_with('/'))
+    };
+    let all: Vec<&str> = there.clone().collect();
+    there.find(|dir| all.iter().any(|path| below(path, dir)))
 }
 
 /// Creates a directory with the permissions of another, always open to its owner.

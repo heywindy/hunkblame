@@ -292,10 +292,9 @@ fn a_lost_helper_is_an_error() {
     let child = child.stderr(Stdio::piped()).spawn().unwrap();
     eventually("the run hangs", || place.lines("pids").len() == 1);
     send("KILL", &place.helpers()[0]);
-    fails_with(
-        &child.wait_with_output().unwrap(),
-        "the helper process is gone",
-    );
+    let out = child.wait_with_output().unwrap();
+    fails_with(&out, "hunkblame: cannot run the command with ");
+    fails_with(&out, "the helper process is gone");
     assert!(!place.alive());
     assert_eq!(place.entries(), 0);
 }

@@ -1,7 +1,6 @@
 //! The CSV a run printed, indexed by key.
 
 use std::collections::HashMap;
-use std::path::Path;
 
 /// The values of the key columns of a row.
 pub type Key = Vec<String>;
@@ -79,10 +78,9 @@ fn prepare(text: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 impl Table {
-    /// Reads CSV with a header line. An empty file is a table without rows.
-    pub fn read(path: &Path, key: &[String]) -> Result<Table, String> {
+    /// Reads CSV with a header line. An empty text is a table without rows.
+    pub fn parse(text: Vec<u8>, key: &[String]) -> Result<Table, String> {
         let bad = |e: csv::Error| format!("the output is not usable CSV: {e}");
-        let text = std::fs::read(path).map_err(|e| format!("cannot read the output: {e}"))?;
         if text.is_empty() {
             return Ok(Table::default());
         }

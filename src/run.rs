@@ -9,10 +9,14 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Most bytes of a command's error output that are kept.
 const MAX_ERRORS: u64 = 8192;
+/// How many bytes must still fit on the disk after a run. If they do not, the
+/// output may have been cut off, and not every command notices that.
+const ROOM: usize = 1 << 16;
 
 /// How a version is put in place before a run.
 pub enum Place {
@@ -33,6 +37,8 @@ pub struct Runner<'a> {
     guard: Guard,
     known: HashMap<u64, Result<PathBuf, String>>,
     pub runs: usize,
+    /// The first error of our own. After it nothing is run any more.
+    broken: OnceLock<String>,
 }
 
 /// Quotes a path for `sh` when it holds anything unusual.
@@ -57,14 +63,15 @@ fn last_errors(path: &Path) -> std::io::Result<String> {
 
 impl Place {
     /// Writes the version with the edits in `set` into `dir`. Returns the
-    /// command to run and the directory to run it in, if not the current one.
+    /// command to run and the directory to run it in, if not the current one,
+    /// or why there can be no such version.
     fn put(
         &self,
         patch: &Patch,
         set: u64,
         dir: &Path,
         command: &str,
-    ) -> std::io::Result<(String, Option<PathBuf>)> {
+    ) -> std::io::Result<Result<(String, Option<PathBuf>), String>> {
         match self {
             Place::File { name } => {
                 let path = dir.join(name);
@@ -74,9 +81,12 @@ impl Place {
                 let command = forms
                     .iter()
                     .fold(command.to_owned(), |c, form| c.replace(form, &path));
-                Ok((command, None))
+                Ok(Ok((command, None)))
             }
-            Place::Copy(repo) => Ok((command.to_owned(), Some(repo.put(patch, set, dir)?))),
+            Place::Copy(repo) => {
+                let dir = repo.put(patch, set, dir)?;
+                Ok(dir.map(|dir| (command.to_owned(), Some(dir))))
+            }
         }
     }
 }
@@ -102,6 +112,7 @@ impl<'a> Runner<'a> {
             guard: guard.map_err(|e| format!("cannot create a temporary directory: {e}"))?,
             known: HashMap::new(),
             runs: 0,
+            broken: OnceLock::new(),
         })
     }
 
@@ -110,26 +121,42 @@ impl<'a> Runner<'a> {
         self.patch.all()
     }
 
+    /// Fails if a version could not be put in place, started or read back. That
+    /// says nothing about the version, so no result may be built on it.
+    pub fn check(&self) -> Result<(), String> {
+        self.broken.get().map_or(Ok(()), |e| Err(e.clone()))
+    }
+
+    /// Passes on what worked, and remembers an error of our own.
+    fn own<T>(&self, result: std::io::Result<T>) -> Result<T, String> {
+        let dir = self.guard.dir.display();
+        let message = |e| format!("cannot run the command with temporary files in {dir}: {e}");
+        result.map_err(|e| self.broken.get_or_init(|| message(e)).clone())
+    }
+
     /// Runs one version. Returns where its CSV is, or why it does not run.
     fn execute(&self, set: u64, number: usize) -> Result<PathBuf, String> {
-        let io = |e: std::io::Error| format!("cannot run the command: {e}");
+        self.check()?;
         let name = |suffix: &str| self.guard.dir.join(format!("{number}{suffix}"));
-        let (work, output, errors) = (name(""), name(".csv"), name(".err"));
-        std::fs::create_dir(&work).map_err(io)?;
+        let (work, output, errors, room) = (name(""), name(".csv"), name(".err"), name(".room"));
+        self.own(std::fs::create_dir(&work))?;
         let put = self.place.put(self.patch, set, &work, &self.command);
-        let (command, dir) = put.map_err(io)?;
+        let (command, dir) = self.own(put)??;
         let dir = dir.as_deref().unwrap_or(Path::new("."));
-        let [out, err] = [&output, &errors].map(|path| File::create(path).map_err(io));
+        let [out, err] = [&output, &errors].map(|path| self.own(File::create(path)));
         let status = self.guard.run(&command, dir, [out?, err?], self.timeout);
-        let problem = match status.map_err(io)? {
+        let status = self.own(status)?;
+        self.own(std::fs::write(&room, [0; ROOM]))?;
+        self.own(std::fs::remove_file(&room))?;
+        let problem = match status {
             None => Some(format!("no result after {} s", self.timeout.as_secs())),
             Some(status) if !status.success() => Some(status.to_string()),
-            Some(_) => Table::read(&output, &self.key).err(),
+            Some(_) => self.read(&output).err(),
         };
         let result = match problem {
             None => Ok(output),
             Some(problem) => {
-                let errors = last_errors(&errors).map_err(io)?;
+                let errors = self.own(last_errors(&errors))?;
                 let _ = std::fs::remove_file(&output);
                 Err(format!("{problem}\n{errors}").trim_end().to_owned())
             }
@@ -137,6 +164,11 @@ impl<'a> Runner<'a> {
         let _ = std::fs::remove_file(&errors);
         let _ = std::fs::remove_dir_all(&work);
         result
+    }
+
+    /// Reads the output of a run.
+    fn read(&self, output: &Path) -> Result<Table, String> {
+        Table::parse(self.own(std::fs::read(output))?, &self.key)
     }
 
     /// Runs each version once, in a new process, and returns the results in
@@ -192,12 +224,12 @@ impl<'a> Runner<'a> {
     /// The output of this version, or why it does not run.
     pub fn table(&mut self, set: u64) -> Result<Table, String> {
         self.fill(&[set]);
-        Table::read(self.known[&set].as_ref().map_err(String::clone)?, &self.key)
+        self.read(self.known[&set].as_ref().map_err(String::clone)?)
     }
 
     /// The outputs of new runs of versions that have already run.
     pub fn again(&mut self, sets: &[u64]) -> Vec<Result<Table, String>> {
         let results = self.execute_all(sets).into_iter();
-        results.map(|r| Table::read(&r?, &self.key)).collect()
+        results.map(|output| self.read(&output?)).collect()
     }
 }

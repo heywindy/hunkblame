@@ -28,8 +28,8 @@ const CASES: [Case; 7] = [
         "4 edits, 13 runs",
     ),
     (
-        "a=1\n#\nb=1\n#\nv=${a?}\n#\nw=${b?}\n#\necho id,v,w; echo 1,$v,$w\n",
-        "c=2\n#\nd=2\n#\nv=${c?}\n#\nw=${d?}\n#\necho id,v,w; echo 1,$v,$w\n",
+        "a=0\n#\nb=0\n#\nc=0\n#\nd=0\n#\ncase $a$b$c$d in 1110|1011) exit 1; esac\necho id,v; echo 1,$a$b$c$d\n",
+        "a=1\n#\nb=1\n#\nc=1\n#\nd=1\n#\ncase $a$b$c$d in 1110|1011) exit 1; esac\necho id,v; echo 1,$a$b$c$d\n",
         "sh < {file}",
         &["--max-runs", "12"],
         1,

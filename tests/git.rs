@@ -236,6 +236,8 @@ fn a_directory_in_the_place_of_a_file() {
     write(dir.path(), "a/b", "2\n");
     let r = report(dir.path(), "echo id; find * | sort", &["--git", "HEAD"]);
     assert_eq!(edits(&r), ["a (deleted file)", "a/b (new file)"]);
+    let reason = &r["failed_runs"][0]["error"];
+    assert_eq!(reason, "a would be a file and a directory");
     assert_eq!(changes(&r).len(), 1);
     assert!(changes(&r)[0].starts_with("a/b added"), "{r:#}");
 }
@@ -726,6 +728,55 @@ fn a_directory_replaced_by_an_ignored_link_is_not_written_through() {
     fails_with(&out, "models is now a symbolic link");
     let text = fs::read_to_string(outside.path().join("a.sql")).unwrap();
     assert_eq!(text, "b\n");
+}
+
+#[test]
+fn the_report_is_the_same_for_every_number_of_jobs() {
+    let dir = edited_models();
+    for run in [MODELS, "cat models/none.sql"] {
+        let expected = hunkblame(dir.path(), run, &["--git", "HEAD", "--json"]);
+        for jobs in ["1", "4", "16"] {
+            let args = ["--git", "HEAD", "--json", "--jobs", jobs];
+            assert_eq!(hunkblame(dir.path(), run, &args), expected, "{jobs} jobs");
+        }
+    }
+}
+
+/// The git that is called here hangs when it is to write the old files.
+#[test]
+fn a_sudden_end_while_git_works_leaves_nothing() {
+    let dir = edited_models();
+    let (tmp, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let started = bin.path().join("started");
+    let hangs = "case \"$*\" in *checkout-index*) touch \"${0%/*}/started\"; exec sleep 5; esac";
+    let fake = format!("#!/bin/sh\n{hangs}\nPATH=${{PATH#*:}} exec git \"$@\"\n");
+    write(bin.path(), "git", &fake);
+    fs::set_permissions(bin.path().join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let mut binary = command(env!("CARGO_BIN_EXE_hunkblame"), dir.path());
+    binary.args(["--git", "HEAD", "--key", "id", "--run", MODELS]);
+    let mut child = binary
+        .env("PATH", path)
+        .env("TMPDIR", tmp.path())
+        .spawn()
+        .unwrap();
+    let wait = |done: &dyn Fn() -> bool| {
+        let start = SystemTime::now();
+        while !done() {
+            assert!(start.elapsed().unwrap() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let entries = || fs::read_dir(tmp.path()).unwrap().count();
+    wait(&|| started.exists());
+    assert_eq!(entries(), 1);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    wait(&|| entries() == 0);
 }
 
 #[test]

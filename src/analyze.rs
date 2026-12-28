@@ -598,6 +598,7 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
     }
     let failed = |name, e| format!("the {name} version does not run: {e}");
     runner.fill(&[0, all]);
+    runner.check()?;
     let old = runner.table(0).map_err(|e| failed("old", e))?;
     let new = runner.table(all).map_err(|e| failed("new", e))?;
     let mut grouping = Grouping {
@@ -617,6 +618,7 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
     let capped = cut && !sure;
     let failures = grouping.failures;
     let again = runner.again(&[0, all]).into_iter().zip(["old", "new"]);
+    runner.check()?;
     let again = again.map(|(table, name)| {
         table.map_err(|e| format!("the {name} version ran once, then failed: {e}"))
     });
@@ -749,6 +751,7 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
         runner.works(group) && runner.works(all & !group)
     };
     let (overridden, unexplained) = others.partition(runs);
+    runner.check()?;
     Ok(Analysis {
         overridden,
         unexplained,
