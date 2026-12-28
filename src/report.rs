@@ -24,6 +24,9 @@ pub const MASKED: &str = "masked: these keys end up unchanged only because edits
 /// The heading over edits whose own effect is not in the final output.
 pub const OVERRIDDEN: &str =
     "overridden: applied alone or left out these give other output, but no change above needs them";
+/// The heading over edits that were not understood before the runs ran out.
+pub const UNEXPLAINED: &str =
+    "unexplained: applied alone or left out these do not run, and the run limit was too low to find out why";
 /// The heading over the errors of trial runs.
 pub const FAILED: &str = "trial runs that failed";
 
@@ -262,6 +265,11 @@ pub fn json(out: &mut impl io::Write, patch: &Patch, a: &Analysis) -> io::Result
         out,
         "overridden",
         numbers(a, &a.overridden).into_iter().map(Json::from),
+    )?;
+    write_list(
+        out,
+        "unexplained",
+        numbers(a, &a.unexplained).into_iter().map(Json::from),
     )?;
     write_list(out, "failed_runs", failures)?;
     write_list(
@@ -507,7 +515,7 @@ pub fn notes(a: &Analysis) -> Vec<(&'static str, String)> {
     }
     if a.capped {
         let text = "the search for edits that only run together was cut short, so groups may be too large or incomplete; allow more with --max-runs";
-        notes.push(("run limit reached", text.to_owned()));
+        notes.push(("run limit too low", text.to_owned()));
     }
     notes
 }
@@ -578,6 +586,7 @@ pub fn text(patch: &Patch, a: &Analysis) -> String {
     }
     write_groups(&mut out, patch, a, NO_EFFECT, &a.no_effect);
     write_groups(&mut out, patch, a, OVERRIDDEN, &a.overridden);
+    write_groups(&mut out, patch, a, UNEXPLAINED, &a.unexplained);
     let masked = masked_keys(a);
     if !masked.is_empty() {
         let _ = writeln!(out, "\n{MASKED}");

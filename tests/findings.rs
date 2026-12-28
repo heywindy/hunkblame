@@ -338,8 +338,27 @@ fn the_run_limit_is_kept_when_edits_cannot_be_left_out() {
     let dir = workspace(&old, &new);
     let text = stdout(hunkblame(dir.path(), "sh {file}", &["--max-runs", "12"]));
     let second = text.lines().nth(1).unwrap();
-    assert!(second.starts_with("run limit reached: "), "{text}");
+    assert!(second.starts_with("run limit too low: "), "{text}");
     assert_eq!(limited(&old, &new, 300)["groups"], json!([[1, 2], [3, 4]]));
+}
+
+/// #3 does not run alone, #2 cannot be left out, and no edit changes a row. The
+/// limit is too low to find out that #2 and #3 belong together.
+#[test]
+fn edits_that_were_not_understood_are_called_so() {
+    let (old, new) = failing_for(3, &[&[3], &[1, 3]]);
+    let rows = |script: String| {
+        script.split("echo id,v; ").next().unwrap().to_owned() + "echo id,v; echo 1,1\n"
+    };
+    let (old, new) = (rows(old), rows(new));
+    let json = limited(&old, &new, 10);
+    assert_eq!(json["unexplained"], json!([2, 3]));
+    assert_eq!(json["overridden"], json!([]));
+    assert_eq!(limited(&old, &new, 300)["unexplained"], json!([]));
+    let dir = workspace(&old, &new);
+    let text = stdout(hunkblame(dir.path(), "sh {file}", &["--max-runs", "10"]));
+    assert!(text.contains("\nunexplained: "), "{text}");
+    assert_eq!(edits_shown(&text), ["#1", "#2", "#3"]);
 }
 
 #[test]

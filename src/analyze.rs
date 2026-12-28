@@ -86,6 +86,9 @@ pub struct Analysis {
     pub masked: Vec<(usize, Key)>,
     /// Groups that do act on the output, but that nothing above depends on.
     pub overridden: Vec<usize>,
+    /// Groups that nothing above depends on and that do not run alone or cannot
+    /// be left out, because the search was cut short.
+    pub unexplained: Vec<usize>,
     pub failures: Vec<Failure>,
     /// Whether the run limit cut the search for groups short, and the check of
     /// the groups could not make up for it.
@@ -728,8 +731,15 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
     let mut shown: HashSet<usize> = causes.flat_map(Cause::groups).collect();
     shown.extend(&no_effect);
     shown.extend(masked.iter().map(|m| m.0));
+    let others = (0..groups.len()).filter(|g| !shown.contains(g));
+    let runs = |g: &usize| {
+        let group = groups[*g];
+        runner.works(group) && runner.works(all & !group)
+    };
+    let (overridden, unexplained) = others.partition(runs);
     Ok(Analysis {
-        overridden: (0..groups.len()).filter(|g| !shown.contains(g)).collect(),
+        overridden,
+        unexplained,
         changes,
         columns,
         shared_columns: compared,

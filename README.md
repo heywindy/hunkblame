@@ -169,6 +169,7 @@ Exit code: 0 no change, 1 changed, 2 error, like `diff`.
 | no effect | The output is the same with this edit alone as with none, and the same without it as with all. |
 | masked | The key ends up unchanged, but only because one edit cancels another. |
 | overridden | The edit does something alone or when left out, but no reported change needs it. |
+| unexplained | The edit does not run alone or cannot be left out, and `--max-runs` was too low to find out why. |
 | trial runs that failed | Which combinations did not run, and the first error of each. |
 
 ## Cost and limits
