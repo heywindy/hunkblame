@@ -6,28 +6,66 @@ mod common;
 use common::{fails_with, hunkblame, workspace, RUN};
 use std::path::Path;
 
-/// Pairs of versions: edits that need each other's effect, edits that do not
-/// run apart, a column that changes by itself, a broken old and a broken new version.
-const CASES: [(&str, &str); 5] = [
+/// One call: both versions, the command, more arguments, the exit code and a
+/// part of the output that shows what the case is about.
+type Case<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], i32, &'a str);
+
+const CASES: [Case; 7] = [
     (
         "select id, amount\nfrom orders\nwhere status = 'paid'\n  and amount > 0;\n",
         "select id, amount * 2 as amount\nfrom orders\nwhere status in ('paid', 'settled')\n  and amount >= 0;\n",
+        RUN,
+        &[],
+        1,
+        "needs all of: #2 and #3",
     ),
     (
         "with a as (select * from orders)\nselect id,\n  amount,\n  status\nfrom a\nwhere amount > 0;\n",
-        "with b as (select * from orders)\nselect id,\n  amount + 1 as amount,\n  status\nfrom b\nwhere amount > 40;\n",
+        "with b as (select * from orders)\nselect id,\n  -amount as amount,\n  status\nfrom b\nwhere amount > 40;\n",
+        RUN,
+        &[],
+        1,
+        "4 edits, 13 runs",
+    ),
+    (
+        "a=1\n#\nb=1\n#\nv=${a?}\n#\nw=${b?}\n#\necho id,v,w; echo 1,$v,$w\n",
+        "c=2\n#\nd=2\n#\nv=${c?}\n#\nw=${d?}\n#\necho id,v,w; echo 1,$v,$w\n",
+        "sh < {file}",
+        &["--max-runs", "12"],
+        1,
+        "run limit reached",
     ),
     (
         "select id, random() as r,\n  amount\nfrom orders\nwhere amount > 0;\n",
         "select id, random() as r,\n  -amount as amount\nfrom orders\nwhere amount > 50;\n",
+        RUN,
+        &[],
+        1,
+        "ignored columns",
+    ),
+    (
+        "select id, amount\nfrom orders\nwhere amount > 0;\n",
+        "select id, amount\nfrom orders\nwhere amount > 50;\n",
+        "sleep 48 & /usr/bin/sqlite3 -csv -header shop.db < {file}",
+        &[],
+        1,
+        "because of #1",
     ),
     (
         "select id, no_such_column\nfrom orders\nwhere amount > 0;\n",
         "select id, amount\nfrom orders\nwhere amount > 50;\n",
+        RUN,
+        &[],
+        2,
+        "the old version does not run",
     ),
     (
         "select id, amount\nfrom orders\nwhere amount > 0;\n",
         "select id, no_such_column\nfrom orders\nwhere amount > 50;\n",
+        RUN,
+        &[],
+        2,
+        "the new version does not run",
     ),
 ];
 
@@ -64,18 +102,33 @@ fn read_log(dir: &Path) -> (Vec<String>, usize) {
 
 #[test]
 fn the_report_is_the_same_for_every_number() {
-    for (number, (old, new)) in CASES.into_iter().enumerate() {
+    for (old, new, run, extra, code, part) in CASES {
         let dir = workspace(old, new);
-        for format in [&["--json"][..], &[]] {
-            let expected = hunkblame(dir.path(), RUN, format);
-            let code = if number < 3 { 1 } else { 2 };
-            assert_eq!(expected.status.code(), Some(code), "case {number}");
-            for jobs in ["1", "4", "16"] {
-                let found = hunkblame(dir.path(), RUN, &[format, &["--jobs", jobs]].concat());
-                assert_eq!(found, expected, "case {number} with {jobs} jobs");
-            }
+        let text = hunkblame(dir.path(), run, extra);
+        let shown = String::from_utf8([&text.stdout[..], &text.stderr].concat()).unwrap();
+        assert!(shown.contains(part), "no {part:?} in {shown}");
+        assert_eq!(text.status.code(), Some(code), "{part}");
+        let json = hunkblame(dir.path(), run, &[extra, &["--json"]].concat());
+        for jobs in ["1", "4", "16"] {
+            let extra = [extra, &["--jobs", jobs]].concat();
+            let found = hunkblame(dir.path(), run, &extra);
+            assert_eq!(found, text, "{part}, {jobs} jobs");
+            let found = hunkblame(dir.path(), run, &[&extra[..], &["--json"]].concat());
+            assert_eq!(found, json, "{part}, {jobs} jobs");
         }
     }
+}
+
+#[test]
+fn a_version_that_takes_too_long_changes_nothing_else() {
+    let (old, new) = edits(4);
+    let dir = workspace(&old, &new);
+    let run = format!("[ $(grep -c ' 2 as' {{file}}) != 1 ] || sleep 300; {RUN}");
+    let with = |jobs| hunkblame(dir.path(), &run, &["--timeout", "1", "--jobs", jobs]);
+    let (one, four) = (with("1"), with("4"));
+    let text = String::from_utf8_lossy(&one.stdout);
+    assert!(text.contains("no result after 1 s"), "{one:?}");
+    assert_eq!(one, four);
 }
 
 #[test]
@@ -95,7 +148,7 @@ fn zero_jobs_is_an_error() {
 }
 
 #[test]
-fn runs_overlap() {
+fn four_runs_meet() {
     let (old, new) = edits(6);
     let dir = workspace(&old, &new);
     let expected = hunkblame(dir.path(), RUN, &["--json"]);

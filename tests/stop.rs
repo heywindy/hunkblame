@@ -4,17 +4,25 @@
 mod common;
 
 use common::{fails_with, workspace, RUN};
+use std::io::Write;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+const PROGRAM: &str = env!("CARGO_BIN_EXE_hunkblame");
 const OLD: &str = "select id, amount\nfrom orders\nwhere amount > 0;\n";
 const NEW: &str = "select id, amount * 2 as amount\nfrom orders\nwhere amount > 50;\n";
 
 /// A command that starts two children, notes the three process ids and hangs.
 const HANG: &str = "for i in 1 2; do sh -c 'echo $$ >> pids; exec sleep 300' & done
+    echo $$ >> pids; wait; cat {file}";
+
+/// A command that hangs, and ends in its own way when it is interrupted, as a
+/// database client does to cancel its query.
+const CAREFUL: &str = "trap 'echo cancelled >> cancelled; exit 1' INT
+    for i in 1 2; do sleep 300 & echo $! >> pids; done
     echo $$ >> pids; wait; cat {file}";
 
 /// A workspace, with an empty `TMPDIR` whose path needs quoting.
@@ -31,50 +39,77 @@ impl Place {
         Place { dir, tmp }
     }
 
-    /// The call of hunkblame with this command, as the leader of a process group.
-    fn command(&self, run: &str, extra: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_hunkblame"));
-        command
-            .args(["old.sql", "new.sql", "--key", "id", "--run", run])
-            .args(extra)
-            .current_dir(self.dir.path())
-            .env("TMPDIR", &self.tmp)
-            .stdin(Stdio::null())
-            .process_group(0);
-        command
+    /// A program that will run here, as the leader of a process group.
+    fn program(&self, name: &str) -> Command {
+        let mut program = Command::new(name);
+        program.current_dir(self.dir.path()).process_group(0);
+        program.env("TMPDIR", &self.tmp).stdin(Stdio::null());
+        program
     }
 
-    /// The process ids that the commands have noted so far.
-    fn pids(&self) -> Vec<String> {
-        let pids = std::fs::read_to_string(self.dir.path().join("pids")).unwrap_or_default();
-        pids.lines().map(str::to_owned).collect()
+    /// The call of hunkblame with this command.
+    fn hunkblame(&self, run: &str, extra: &[&str]) -> Command {
+        let mut program = self.program(PROGRAM);
+        program.args(["old.sql", "new.sql", "--key", "id", "--run", run]);
+        program.args(extra);
+        program
     }
 
-    /// Whether any of the noted processes is alive.
+    /// Calls hunkblame, which must have cleaned up when it ends.
+    fn finish(&self, run: &str, extra: &[&str]) -> Output {
+        let out = self.hunkblame(run, extra).output().unwrap();
+        assert_eq!((self.helpers().len(), self.entries()), (0, 0));
+        out
+    }
+
+    /// The lines of a file that the commands write, if there is one.
+    fn lines(&self, name: &str) -> Vec<String> {
+        let text = std::fs::read_to_string(self.dir.path().join(name)).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    /// Whether any process is alive that the commands noted in `pids`.
     fn alive(&self) -> bool {
+        let pids = self.lines("pids").join(",");
         let ps = Command::new("ps")
-            .args(["-o", "stat=", "-p", &self.pids().join(",")])
-            .output()
-            .unwrap();
-        let states = String::from_utf8(ps.stdout).unwrap();
+            .args(["-o", "stat=", "-p", &pids])
+            .output();
+        let states = String::from_utf8(ps.unwrap().stdout).unwrap();
         states.lines().any(|state| !state.trim().starts_with('Z'))
     }
 
-    /// How many helper processes work for this `TMPDIR`.
-    fn helpers(&self) -> usize {
+    /// The ids of the helper processes that work for this `TMPDIR`.
+    fn helpers(&self) -> Vec<String> {
         let ps = Command::new("ps")
-            .args(["-axww", "-o", "command="])
-            .output()
-            .unwrap();
-        let ps = String::from_utf8_lossy(&ps.stdout);
+            .args(["-axww", "-o", "pid=,command="])
+            .output();
+        let ps = String::from_utf8_lossy(&ps.unwrap().stdout).into_owned();
         let tmp = self.tmp.to_str().unwrap();
         let ours = |line: &&str| line.contains("hunkblame-helper") && line.contains(tmp);
-        ps.lines().filter(ours).count()
+        let ids = ps
+            .lines()
+            .filter(ours)
+            .filter_map(|l| l.split_whitespace().next());
+        ids.map(str::to_owned).collect()
     }
 
     /// How many entries `TMPDIR` has.
     fn entries(&self) -> usize {
         std::fs::read_dir(&self.tmp).unwrap().count()
+    }
+
+    /// Waits until the old and the new version hang, side by side.
+    fn hangs(&self) {
+        eventually("both runs hang", || self.lines("pids").len() == 6);
+        assert!(self.alive());
+        assert_eq!((self.helpers().len(), self.entries()), (1, 1));
+    }
+
+    /// Waits until nothing is left.
+    fn is_cleaned_up(&self) {
+        eventually("the commands are gone", || !self.alive());
+        eventually("the directory is gone", || self.entries() == 0);
+        eventually("the helper is gone", || self.helpers().is_empty());
     }
 }
 
@@ -87,62 +122,126 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// Sends a signal to a process, or to its group.
-fn send(signal: &str, child: &Child, group: bool) {
-    let target = format!("{}{}", if group { "-" } else { "" }, child.id());
+/// Sends a signal to a process, or to a group if there is a minus sign.
+fn send(signal: &str, target: &str) {
     let kill = Command::new("kill")
-        .args(["-s", signal, "--", &target])
+        .args(["-s", signal, "--", target])
         .status();
     assert!(kill.unwrap().success());
 }
 
-/// Ends hunkblame with a signal while the old and the new version hang.
-fn ended_by(signal: &str, number: i32, group: bool) {
+/// Ends hunkblame, or its whole group, with a signal while two runs hang.
+fn ended_by(signal: &str, number: i32, group: bool, run: &str) -> Place {
     let place = Place::new();
-    let mut child = place.command(HANG, &["--jobs", "2"]).spawn().unwrap();
-    eventually("both runs started", || place.pids().len() == 6);
-    assert!(place.alive());
-    assert_eq!((place.helpers(), place.entries()), (1, 1));
-    send(signal, &child, group);
+    let mut child = place.hunkblame(run, &["--jobs", "2"]).spawn().unwrap();
+    place.hangs();
+    send(
+        signal,
+        &format!("{}{}", if group { "-" } else { "" }, child.id()),
+    );
     assert_eq!(child.wait().unwrap().signal(), Some(number));
+    place.is_cleaned_up();
+    place
+}
+
+#[test]
+fn interrupt_of_the_whole_group() {
+    ended_by("INT", 2, true, HANG);
+}
+
+#[test]
+fn hangup_of_the_whole_group() {
+    ended_by("HUP", 1, true, HANG);
+}
+
+#[test]
+fn sigterm() {
+    ended_by("TERM", 15, false, HANG);
+}
+
+#[test]
+fn sigkill() {
+    ended_by("KILL", 9, false, HANG);
+}
+
+#[test]
+fn ctrl_c_typed_in_a_terminal() {
+    let place = Place::new();
+    let call = "old.sql new.sql --key id --jobs 2 --run \"$(cat run)\"";
+    std::fs::write(place.dir.path().join("run"), HANG).unwrap();
+    std::fs::write(
+        place.dir.path().join("go"),
+        format!("exec '{PROGRAM}' {call}\n"),
+    )
+    .unwrap();
+    let args: &[&str] = match std::env::consts::OS {
+        "linux" => &["-qc", "sh go", "/dev/null"],
+        _ => &["-q", "/dev/null", "sh", "go"],
+    };
+    let mut terminal = place.program("script");
+    terminal
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    let mut terminal = terminal.spawn().unwrap();
+    place.hangs();
+    terminal.stdin.as_mut().unwrap().write_all(b"\x03").unwrap();
+    place.is_cleaned_up();
+    terminal.wait().unwrap();
+}
+
+#[test]
+fn a_signal_to_the_helper_as_well() {
+    let place = Place::new();
+    let mut child = place.hunkblame(HANG, &["--jobs", "2"]).spawn().unwrap();
+    place.hangs();
+    for signal in ["INT", "HUP", "QUIT", "TERM"] {
+        send(signal, &place.helpers()[0]);
+    }
+    send("TERM", &child.id().to_string());
+    child.wait().unwrap();
+    place.is_cleaned_up();
+}
+
+#[test]
+fn commands_that_ignore_signals() {
+    let run = format!("trap '' HUP INT QUIT TERM; {HANG}");
+    ended_by("TERM", 15, false, &run);
+}
+
+#[test]
+fn commands_can_cancel_a_query() {
+    for signal in [("TERM", 15), ("KILL", 9)] {
+        let place = ended_by(signal.0, signal.1, false, CAREFUL);
+        assert_eq!(place.lines("cancelled").len(), 2);
+    }
+    let place = Place::new();
+    let out = place.finish(CAREFUL, &["--jobs", "2", "--timeout", "1"]);
+    fails_with(&out, "the old version does not run: no result after 1 s");
+    assert_eq!(place.lines("cancelled").len(), 2);
+}
+
+#[test]
+fn a_timeout_stops_several_jobs() {
+    let place = Place::new();
+    let out = place.finish(HANG, &["--jobs", "2", "--timeout", "1"]);
+    fails_with(&out, "the old version does not run: no result after 1 s");
+    assert_eq!(place.lines("pids").len(), 6);
     eventually("the commands are gone", || !place.alive());
-    eventually("the directory is gone", || place.entries() == 0);
-    eventually("the helper is gone", || place.helpers() == 0);
 }
 
 #[test]
-fn ctrl_c_cleans_up() {
-    ended_by("INT", 2, true);
-}
-
-#[test]
-fn a_closed_terminal_cleans_up() {
-    ended_by("HUP", 1, true);
-}
-
-#[test]
-fn sigterm_cleans_up() {
-    ended_by("TERM", 15, false);
-}
-
-#[test]
-fn sigkill_cleans_up() {
-    ended_by("KILL", 9, false);
-}
-
-#[test]
-fn a_normal_run_leaves_nothing() {
+fn background_processes_do_not_outlive_a_run() {
     let place = Place::new();
     let run = format!("sleep 300 & echo $! >> pids; {RUN}");
-    let out = place.command(&run, &["--jobs", "4"]).output().unwrap();
-    assert_eq!((place.helpers(), place.entries()), (0, 0));
+    let out = place.finish(&run, &["--jobs", "4"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert_eq!(place.pids().len(), 6);
-    eventually("what the commands left is gone", || !place.alive());
+    assert_eq!(place.lines("pids").len(), 6);
+    eventually("the processes are gone", || !place.alive());
 }
 
 #[test]
-fn what_a_command_leaves_is_stopped_before_the_end() {
+fn background_processes_end_before_the_next_run_needs_them_gone() {
     let place = Place::new();
     let run = format!(
         "n=0
@@ -154,26 +253,28 @@ fn what_a_command_leaves_is_stopped_before_the_end() {
         sleep 300 & echo $! > left
         {RUN}"
     );
-    let out = place.command(&run, &[]).output().unwrap();
+    let out = place.finish(&run, &[]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
 }
 
 #[test]
 fn a_broken_version_leaves_nothing() {
-    let place = Place::new();
-    let out = place.command("cat {file} >&2; exit 3", &[]).output();
-    let out = out.unwrap();
-    assert_eq!((place.helpers(), place.entries()), (0, 0));
+    let out = Place::new().finish("cat {file} >&2; exit 3", &[]);
     fails_with(&out, "exit status: 3");
 }
 
 #[test]
-fn a_timeout_stops_several_jobs() {
+fn a_lost_helper_is_an_error() {
     let place = Place::new();
-    let extra = ["--jobs", "2", "--timeout", "1"];
-    let out = place.command(HANG, &extra).output().unwrap();
-    assert_eq!((place.helpers(), place.entries()), (0, 0));
-    fails_with(&out, "the old version does not run: no result after 1 s");
-    assert_eq!(place.pids().len(), 6);
-    eventually("the commands are gone", || !place.alive());
+    let run = "echo $$ >> pids; exec sleep 300 < {file}";
+    let mut child = place.hunkblame(run, &["--timeout", "2"]);
+    let child = child.stderr(Stdio::piped()).spawn().unwrap();
+    eventually("the run hangs", || place.lines("pids").len() == 1);
+    send("KILL", &place.helpers()[0]);
+    fails_with(
+        &child.wait_with_output().unwrap(),
+        "the helper process is gone",
+    );
+    assert!(!place.alive());
+    assert_eq!(place.entries(), 0);
 }
