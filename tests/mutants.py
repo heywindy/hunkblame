@@ -16,19 +16,20 @@ WORKERS = 4
 
 MUTANTS = [
     ("no line pairing", "hunks.rs", "if o.len() == n.len() {", "if o.is_empty() && n.is_empty() {", [2, 3]),
-    ("no grouping of dependent edits", "analyze.rs", "if runner.get(1 << i).is_some() {", "if i < count {", [4]),
-    ("unstable columns kept", "analyze.rs", "self.columns.extend(column);", "drop(column);", [5]),
-    ("enough means differs from old", "analyze.rs", "which(&|t| reached(&t.alone))",
-     "which(&|t| t.alone.as_ref().is_some_and(|t| value(t, &key, &kind, &compared) != before))", [2]),
-    ("no leave-one-out test", "analyze.rs", "which(&|t| !reached(&t.without))", "which(&|_| false)", [2, 3]),
-    ("repeated keys overwrite", "table.rs", "rows.entry(key).or_default().push(row);", "rows.insert(key, vec![row]);", [5]),
-    ("cells not compared", "analyze.rs", "(1, 1) => columns.iter().cloned().map(Kind::Cell).collect(),", "(1, 1) => vec![],", [2, 4]),
-    ("no_effect tested one way", "analyze.rs", " && same(&trials[*g].without, &new)", "", [1]),
-    ("zero rows is an error", "table.rs", "return Ok(Table::default());", 'return Err(Invalid::Malformed("empty".into()));', [3]),
-    ("masked keys dropped", "analyze.rs", "if units.is_empty() {", "if units.len() > usize::MAX - 1 {", [1, 3]),
-    ("added compared by content", "analyze.rs", "value(t, &key, &kind, &compared) == after",
-     "value(t, &key, &kind, &compared) == after && (kind != Kind::Added || t.select(&key, &compared) == new.select(&key, &compared))", [2]),
-    ("rows compared by count", "analyze.rs", "Kind::Rows => Value::Rows(owned(columns)),", "Kind::Rows => Value::Count(table.count(key)),", [6]),
+    ("no grouping of dependent edits", "analyze.rs", "if runner.works(1 << i) {", "if i < count {", [4]),
+    ("unstable columns kept", "analyze.rs", "unstable.columns.extend(found);", "drop(found);", [5]),
+    ("enough means differs from old", "analyze.rs", "if alone.as_ref().is_some_and(|view| reached(view, unit)) {",
+     "let turned = Unit { key: unit.key.clone(), kind: unit.kind.clone(), old: unit.new.clone(), new: unit.old.clone(), enough: vec![], needed: vec![] };"
+     " if alone.as_ref().is_some_and(|view| !reached(view, &turned)) {", [2]),
+    ("no leave-one-out test", "analyze.rs", "if !without.as_ref().is_some_and(|view| reached(view, unit)) {", "if without.is_none() {", [2, 3]),
+    ("repeated keys overwrite", "table.rs", "table.rows.entry(key).or_default().push(row);", "table.rows.insert(key, vec![row]);", [5]),
+    ("cells not compared", "analyze.rs", ".filter(|(_, (x, y))| x != y)", ".filter(|(_, (x, y))| x != y && x.is_empty() && y.is_empty())", [2, 4]),
+    ("no_effect tested one way", "analyze.rs", "if same(&alone, &old) && same(&without, &new) {", "if same(&alone, &old) {", [1]),
+    ("zero rows is an error", "table.rs", "return Ok(Table::default());", 'return Err("empty".into());', [3]),
+    ("masked keys dropped", "analyze.rs", "masked.extend(", "Vec::new().extend(", [1, 3]),
+    ("added compared by content", "analyze.rs", "if !without.as_ref().is_some_and(|view| reached(view, unit)) {",
+     "if !without.as_ref().is_some_and(|view| reached(view, unit) && (unit.kind != Kind::Added || view.same(&new_view, &unit.key))) {", [2]),
+    ("rows compared by count", "analyze.rs", "(x, y) if x == y => Vec::new(),", "(x, y) if x.len() == y.len() => Vec::new(),", [6]),
 ]
 
 
