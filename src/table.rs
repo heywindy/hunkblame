@@ -55,7 +55,7 @@ fn prepare(text: Vec<u8>) -> Result<Vec<u8>, String> {
                 header = false;
                 At::Start
             }
-            (_, b'\r') => at,
+            (_, b'\r') => At::Start,
             _ => At::Plain,
         };
         empty = matches!(byte, b'\n') && at == At::Start || empty && *byte == b'\r';
@@ -235,5 +235,10 @@ mod tests {
         assert_eq!(rows("id\r\n\r\na\r\n").unwrap(), [[""], ["a"]]);
         assert_eq!(rows("id\n\"a\n\nb\"\n").unwrap(), [["a\n\nb"]]);
         assert_eq!(rows("id,v\n1,2\n\n").unwrap(), [["1", "2"]]);
+    }
+
+    #[test]
+    fn a_lone_carriage_return_ends_a_row() {
+        assert_eq!(rows("id\na\r\"b\n\nc\"").unwrap(), [["a"], ["b\n\nc"]]);
     }
 }
