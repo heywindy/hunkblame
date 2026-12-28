@@ -1,0 +1,16 @@
+[package]
+name = "hunkblame"
+version = "0.1.0"
+edition = "2021"
+description = "Which edit in your script changed which row? Reruns it with each diff hunk on and off."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["sql", "diff", "data", "review", "dbt"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+serde_json = "1"
+similar = "3"
+tempfile = "3"
