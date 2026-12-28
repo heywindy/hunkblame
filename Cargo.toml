@@ -4,8 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "Which edit in your script changed which row? Reruns it with each diff hunk on and off."
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/windyboy03/hunkblame"
 readme = "README.md"
-keywords = ["sql", "diff", "data", "review", "dbt"]
+keywords = ["sql", "diff", "csv", "data", "review"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
