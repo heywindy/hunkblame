@@ -5,11 +5,11 @@
 //! does not reach it. A small `sh` process, the helper, therefore keeps a list
 //! of the groups that run. It reads the changes to that list from a pipe. Only
 //! this process holds the write end, and each new command until it has put
-//! itself on the list, so no moment is left in which a command runs unlisted.
-//! When this process is gone, the helper reaches the end of the pipe, kills the
+//! itself on the list, so there is no moment in which a command runs unlisted.
+//! When this process is gone, the helper reaches the end of the pipe, stops the
 //! groups on the list and removes the directory.
 //!
-//! A command that moves to a process group of its own is out of reach.
+//! A program that moves to a process group of its own is out of reach.
 
 use std::fs::File;
 use std::io::{Error, Result, Write};
@@ -21,37 +21,57 @@ use std::time::{Duration, Instant};
 
 /// The helper. Its argument is the directory to remove.
 ///
-/// `+ 12` puts group 12 on the list. `- 12` takes it off and kills what is left
-/// of it. That comes right after the end of the command, long before the system
-/// has gone through all other numbers and gives 12 to a new process. The helper
-/// ignores the signals of a terminal and starts nothing before the pipe ends.
-/// It removes the directory in several attempts, since a process that was just
-/// killed may still finish a write.
+/// Every line it reads has a word and the number of a group. `run` puts the
+/// group on the list. `stop` interrupts it, as Ctrl-C would, so that a database
+/// client can cancel its query, and kills what is still there a second later.
+/// `end` says that the command has ended: what it left is killed at once and
+/// the group leaves the list. That is long before the system has gone through
+/// all other numbers and gives this one to a new process.
+///
+/// `send` repeats a signal until the groups are gone, because a process that is
+/// being forked at that moment can be missed. If nothing is left, as after most
+/// runs, it starts no process. The helper ignores the signals that a terminal
+/// or `pkill` may send to it. A killed process may still finish a write, so
+/// removing the directory is tried again too.
 const HELPER: &str = r#"
 trap '' HUP INT QUIT TERM
 list=
-while read -r change group; do
-  others=
-  for g in $list; do
-    [ "$g" = "$group" ] || others="$others $g"
+send() {
+  name=$1
+  shift
+  for pause in 0.01 0.02 0.05 0.1 0.2 0.2 0.2 0.2; do
+    left=
+    for g; do kill "-$name" "-$g" && left=1; done
+    [ "$left" ] || return
+    sleep $pause
   done
-  case $change in
-    +) list="$others $group" ;;
-    -) list=$others; kill -9 "-$group" ;;
+}
+finish() {
+  for g; do kill -INT "-$g"; done
+  send 0 "$@"
+  send 9 "$@"
+}
+while read -r word group; do
+  case $word in
+    run) list="$list $group" ;;
+    stop) finish "$group" ;;
+    end)
+      send 9 "$group"
+      others=
+      for g in $list; do [ "$g" = "$group" ] || others="$others $g"; done
+      list=$others ;;
   esac
 done
-for g in $list; do
-  kill -9 "-$g"
-done
-for i in 1 2 3 4 5 6 7 8 9 10; do
-  [ -e "$1" ] || exit 0
-  rm -rf -- "$1" || sleep 0.1
+finish $list
+for pause in 0.1 0.1 0.2 0.2 0.5; do
+  [ -e "$1" ] || break
+  rm -rf -- "$1" || sleep $pause
 done
 "#;
 
 /// What a new process does: it puts itself on the list through its standard
 /// input, then closes that and becomes the command.
-const START: &str = r#"echo "+ $$" >&0; exec sh -c "$1" </dev/null"#;
+const START: &str = r#"echo "run $$" >&0; exec sh -c "$1" </dev/null"#;
 
 /// The helper process. Dropping this waits until it has cleaned up.
 pub struct Guard {
@@ -61,16 +81,16 @@ pub struct Guard {
 /// Waits for `child`. Returns `None` if it still runs after `timeout`.
 fn wait(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>> {
     let start = Instant::now();
-    let mut pause = Duration::from_millis(1);
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
-        if start.elapsed() >= timeout {
+        let waited = start.elapsed();
+        if waited >= timeout {
             return Ok(None);
         }
-        std::thread::sleep(pause);
-        pause = (pause * 2).min(Duration::from_millis(50));
+        let pause = waited / 20;
+        std::thread::sleep(pause.clamp(Duration::from_millis(1), Duration::from_millis(50)));
     }
 }
 
@@ -94,11 +114,22 @@ impl Guard {
         pipe.ok_or_else(|| Error::other("the helper process is gone"))
     }
 
-    /// Kills what is left of the group that `child` leads.
-    fn stop(&self, child: &Child) -> Result<()> {
-        let line = format!("- {}\n", child.id());
+    /// Sends the helper a word about the group that `child` leads.
+    fn tell(&self, word: &str, child: &Child) -> Result<()> {
+        let line = format!("{word} {}\n", child.id());
         let gone = |e| Error::other(format!("the helper process is gone: {e}"));
         self.pipe()?.write_all(line.as_bytes()).map_err(gone)
+    }
+
+    /// Waits for `child`, stops it after `timeout` and clears its group.
+    fn watch(&self, child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>> {
+        let status = wait(child, timeout)?;
+        if status.is_none() {
+            self.tell("stop", child)?;
+            child.wait()?;
+        }
+        self.tell("end", child)?;
+        Ok(status)
     }
 
     /// Runs `command` with `sh` in `dir`, writing to the files for its output
@@ -118,15 +149,12 @@ impl Guard {
             .stderr(errors)
             .process_group(0)
             .spawn()?;
-        let status = wait(&mut child, timeout)?;
-        if status.is_none() {
-            if self.stop(&child).is_err() {
-                child.kill()?;
-            }
-            child.wait()?;
+        let status = self.watch(&mut child, timeout);
+        if status.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        self.stop(&child)?;
-        Ok(status)
+        status
     }
 }
 
