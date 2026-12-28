@@ -6,6 +6,7 @@
 
 mod analyze;
 mod hunks;
+mod repo;
 mod report;
 mod run;
 mod table;
@@ -16,20 +17,30 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+/// The two ways to call the program.
+const USAGE: &str = "hunkblame OLD NEW --key COLUMN[,COLUMN] --run 'COMMAND {file}' [OPTIONS]
+       hunkblame --git REV [PATH]... --key COLUMN[,COLUMN] --run 'COMMAND' [OPTIONS]";
+
 /// Which edit in your script changed which row?
 ///
 /// Exits 0 when the output is the same, 1 when it changed, 2 on error.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, override_usage = USAGE)]
 struct Args {
-    /// Script before the edits
-    old: PathBuf,
-    /// Script after the edits
-    new: PathBuf,
+    /// The script before and after the edits; with --git, the files and
+    /// directories whose changes count as edits [default: all]
+    #[arg(value_name = "PATH")]
+    paths: Vec<PathBuf>,
+    /// Take the edits from git: all that changed since this branch left REV,
+    /// uncommitted work and new files included. Each run gets its own copy of
+    /// the working directory
+    #[arg(long, value_name = "REV", num_args = 0..=1, default_missing_value = "")]
+    git: Option<String>,
     /// Column that identifies a row; separate several with commas
     #[arg(long, value_delimiter = ',', required = true)]
     key: Vec<String>,
-    /// Shell command that runs the script at {file} and prints CSV with a header
+    /// Shell command that prints CSV with a header; without --git, {file} is
+    /// the path of the script
     #[arg(long)]
     run: String,
     /// Print the report as JSON
@@ -57,9 +68,14 @@ fn script_name(old: &Path, new: &Path) -> String {
     name.map_or("script".into(), |name| name.to_string_lossy().into_owned())
 }
 
-/// Reads both scripts, analyses them and prints the report. Returns whether
-/// anything changed.
-fn hunkblame(args: Args) -> Result<bool, String> {
+/// The edits between two files.
+fn from_files(args: &Args) -> Result<(hunks::Patch, run::Place), String> {
+    let [old, new] = args.paths.as_slice() else {
+        return Err(format!(
+            "give two files, OLD and NEW, or --git REV for the changes in a repository\n\n\
+             Usage: {USAGE}"
+        ));
+    };
     let read = |path: &PathBuf| {
         std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
     };
@@ -67,16 +83,43 @@ fn hunkblame(args: Args) -> Result<bool, String> {
         return Err("--run must contain {file}".to_owned());
     }
     let patch = hunks::Patch::new(vec![hunks::Versions {
-        path: if is_pipe(&args.new) {
+        path: if is_pipe(new) {
             String::new()
         } else {
-            args.new.display().to_string()
+            new.display().to_string()
         },
-        old: Some(read(&args.old)?),
-        new: Some(read(&args.new)?),
+        old: Some(read(old)?),
+        new: Some(read(new)?),
     }])?;
-    let place = run::Place::File {
-        name: script_name(&args.old, &args.new),
+    let name = script_name(old, new);
+    Ok((patch, run::Place::File { name }))
+}
+
+/// The edits in the working directory since the current branch left `rev`.
+fn from_git(rev: &str, args: &Args) -> Result<(hunks::Patch, run::Place), String> {
+    if args.run.contains("{file}") {
+        return Err(
+            "with --git there is no {file}: the command runs in a copy of the \
+                    repository, so name the files themselves, as in 'cat models/*.sql | ...'"
+                .to_owned(),
+        );
+    }
+    let (repo, versions) = repo::Repo::open(rev, &args.paths)?;
+    let patch = hunks::Patch::new(versions).map_err(|e| {
+        format!(
+            "{e}: name the files or directories to test after the revision, as in \
+             `--git {rev} models/orders`; the others then stay as they are now in every run"
+        )
+    })?;
+    Ok((patch, run::Place::Copy(repo)))
+}
+
+/// Finds the edits, analyses them and prints the report. Returns whether
+/// anything changed.
+fn hunkblame(args: Args) -> Result<bool, String> {
+    let (patch, place) = match &args.git {
+        Some(rev) => from_git(rev, &args)?,
+        None => from_files(&args)?,
     };
     let timeout = Duration::from_secs(args.timeout);
     let key = args.key.iter().map(|name| name.trim().to_owned()).collect();

@@ -1,6 +1,7 @@
 //! Runs the script with a chosen set of edits and keeps the output on disk.
 
 use crate::hunks::Patch;
+use crate::repo::Repo;
 use crate::table::Table;
 use std::collections::HashMap;
 use std::fs::File;
@@ -18,6 +19,8 @@ const MAX_ERRORS: u64 = 8192;
 pub enum Place {
     /// As one file with this name; its path replaces `{file}` in the command.
     File { name: String },
+    /// As a copy of a repository's working directory, where the command runs.
+    Copy(Repo),
 }
 
 /// Runs versions of the script.
@@ -94,6 +97,7 @@ impl Place {
                     .fold(command.to_owned(), |c, form| c.replace(form, &path));
                 Ok((command, None))
             }
+            Place::Copy(repo) => Ok((command.to_owned(), Some(repo.put(patch, set, dir)?))),
         }
     }
 }

@@ -163,6 +163,13 @@ impl Patch {
         segments
     }
 
+    /// The paths of the files that differ, in the order of the file numbers.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.files
+            .iter()
+            .map(|(versions, _)| versions.path.as_str())
+    }
+
     /// The set holding every edit.
     pub fn all(&self) -> u64 {
         (0..self.hunks.len()).fold(0, |set, i| set | 1 << i)
