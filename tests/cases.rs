@@ -281,3 +281,110 @@ order by o.id, t.tag;
     assert_eq!(r["no_effect"], serde_json::json!([]));
     assert_eq!(r["runs"], 6);
 }
+
+/// Checks the exit code and that stderr holds `message`.
+fn fails_with(out: &Output, message: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains(message), "stderr: {stderr}");
+}
+
+#[test]
+fn same_script_exits_0() {
+    let dir = workspace(CASE_1_OLD, CASE_1_OLD);
+    assert_eq!(hunkblame(dir.path(), RUN, &[]).status.code(), Some(0));
+}
+
+#[test]
+fn edits_without_effect_exit_0() {
+    let dir = workspace(CASE_1_OLD, &CASE_1_OLD.replace("id > 0", "id > -1"));
+    let out = hunkblame(dir.path(), RUN, &["--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["no_effect"], serde_json::json!([1]));
+    assert_eq!(r["runs"], 4);
+}
+
+#[test]
+fn text_report_shows_cause_code_and_key() {
+    let dir = workspace(CASE_1_OLD, CASE_1_NEW);
+    let out = hunkblame(dir.path(), RUN, &[]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains(
+            "because of #1 (1 key)
+  #1  - where status = 'paid'
+      + where status in ('paid', 'settled')
+    id=3  added: 0 rows -> 1 row
+"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("  #3  id=5\n"), "{text}");
+}
+
+#[test]
+fn new_column_is_reported_and_is_not_no_effect() {
+    let new = CASE_1_OLD.replace("id, customer, amount", "id, customer, amount, country");
+    let r = report(CASE_1_OLD, &new);
+    assert_eq!(r["only_new_columns"], serde_json::json!(["country"]));
+    assert_eq!(r["no_effect"], serde_json::json!([]));
+    assert_eq!(changes(&r), [""; 0]);
+}
+
+#[test]
+fn broken_new_version_exits_2_with_its_stderr() {
+    let dir = workspace(CASE_1_OLD, &CASE_1_OLD.replace("orders", "nowhere"));
+    let out = hunkblame(dir.path(), RUN, &[]);
+    fails_with(&out, "the new version does not run");
+    fails_with(&out, "no such table: nowhere");
+}
+
+#[test]
+fn duplicate_column_exits_2() {
+    let dir = workspace(
+        CASE_1_OLD,
+        &CASE_1_OLD.replace("customer, amount", "customer, id"),
+    );
+    fails_with(&hunkblame(dir.path(), RUN, &[]), "\"id\" appears twice");
+}
+
+#[test]
+fn missing_key_column_exits_2() {
+    let dir = workspace(
+        CASE_1_OLD,
+        &CASE_1_OLD.replace("select id,", "select id as k,"),
+    );
+    fails_with(&hunkblame(dir.path(), RUN, &[]), "no key column \"id\"");
+}
+
+#[test]
+fn slow_command_and_its_children_are_stopped() {
+    let dir = workspace(CASE_1_OLD, CASE_1_NEW);
+    let start = std::time::Instant::now();
+    let run = "cat {file} >/dev/null; (sleep 3; touch survived) & sleep 30";
+    let out = hunkblame(dir.path(), run, &["--timeout", "1"]);
+    fails_with(&out, "no result after 1 s");
+    assert!(start.elapsed().as_secs() < 10);
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!(!dir.path().join("survived").exists());
+}
+
+#[test]
+fn more_than_64_edits_exit_2() {
+    let old: String = (0..65).map(|i| format!("a{i}\n")).collect();
+    let dir = workspace(&old, &old.replace('a', "b"));
+    fails_with(&hunkblame(dir.path(), RUN, &[]), "65 edits found");
+    let old: String = (0..64).map(|i| format!("a{i}\n")).collect();
+    let dir = workspace(&old, &old.replace('a', "b"));
+    let out = hunkblame(dir.path(), "cat {file} >/dev/null", &["--json"]);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn script_keeps_its_extension() {
+    let dir = workspace(CASE_1_OLD, CASE_1_NEW);
+    let run =
+        "case {file} in *.sql) /usr/bin/sqlite3 -csv -header shop.db < {file};; *) exit 9;; esac";
+    assert_eq!(hunkblame(dir.path(), run, &[]).status.code(), Some(1));
+}
