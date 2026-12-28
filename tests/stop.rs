@@ -288,9 +288,9 @@ fn a_broken_version_leaves_nothing() {
 fn a_lost_helper_is_an_error() {
     let place = Place::new();
     let run = "echo $$ >> pids; exec sleep 300 < {file}";
-    let mut child = place.hunkblame(run, &["--timeout", "2"]);
+    let mut child = place.hunkblame(run, &["--jobs", "2", "--timeout", "2"]);
     let child = child.stderr(Stdio::piped()).spawn().unwrap();
-    eventually("the run hangs", || place.lines("pids").len() == 1);
+    eventually("both runs hang", || place.lines("pids").len() == 2);
     send("KILL", &place.helpers()[0]);
     let out = child.wait_with_output().unwrap();
     fails_with(&out, "hunkblame: cannot run the command with ");
