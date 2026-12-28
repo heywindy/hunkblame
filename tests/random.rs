@@ -107,6 +107,7 @@ const COVERAGE: &[&str] = &[
     "version without the key",
     "version without a shared column",
     "other line ends",
+    "alike lines paired in an unequal block",
     "exit 2",
 ];
 
@@ -566,12 +567,64 @@ fn parse(text: &str, key: &[&str]) -> Result<Table, &'static str> {
 struct Hunk {
     at: Range<usize>,
     lines: Vec<String>,
+    /// Whether these are two alike lines of a block with more lines on one side.
+    alike: bool,
+}
+
+/// How many words two lines have in common in the same order, or `None` when they are not alike.
+///
+/// Words are runs of letters, digits and `_`. Alike lines have a word in common, and at least half
+/// as many as there are in the line with more words. `ends[n]` is the first place in `new` where
+/// n + 1 common words can end.
+fn likeness(old: &str, new: &str) -> Option<usize> {
+    let [old, new] = [old, new].map(|line| -> Vec<&str> {
+        let words = line.split(|c: char| !(c == '_' || c.is_alphanumeric()));
+        words.filter(|word| !word.is_empty()).collect()
+    });
+    let mut ends: Vec<usize> = Vec::new();
+    for word in &old {
+        for at in (0..new.len()).rev().filter(|&at| new[at] == *word) {
+            let shorter = ends.iter().take_while(|&&end| end < at).count();
+            ends.splice(shorter..ends.len().min(shorter + 1), [at]);
+        }
+    }
+    let half = old.len().max(new.len()).div_ceil(2);
+    (ends.len() >= half.max(1)).then_some(ends.len())
+}
+
+/// The pairs of alike lines in a block, as places in `old` and `new`.
+///
+/// For the lines from each pair of places on, `best` holds the most words in common and the pairs
+/// that reach it. Of equal ways the first counts: to pair the two lines at these places, to skip
+/// the old one, to skip the new one.
+fn alike(old: &[String], new: &[String]) -> Vec<(usize, usize)> {
+    type Way = (usize, Vec<(usize, usize)>);
+    let mut best: BTreeMap<(usize, usize), Way> = BTreeMap::new();
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            let rest = |i, j| best.get(&(i, j)).cloned().unwrap_or_default();
+            let pair = likeness(&old[i], &new[j]).map(|words| {
+                let (total, pairs) = rest(i + 1, j + 1);
+                (total + words, [vec![(i, j)], pairs].concat())
+            });
+            let ways: Vec<Way> = pair
+                .into_iter()
+                .chain([rest(i + 1, j), rest(i, j + 1)])
+                .collect();
+            let most = ways.iter().map(|way| way.0).max();
+            let first = ways.into_iter().find(|way| Some(way.0) == most);
+            best.insert((i, j), first.unwrap());
+        }
+    }
+    best.remove(&(0, 0)).unwrap_or_default().1
 }
 
 /// The hunks between two scripts that pass [`has_one_diff`].
 ///
 /// Differing lines next to each other form a block. A block with as many old as new lines is split
-/// into pairs of lines, any other block is one hunk.
+/// into pairs of lines. In any other block the pairs that [`alike`] finds are hunks, and so are the
+/// lines before, between and after them. The limits for large blocks and many hunks are left out,
+/// because no script here comes near them.
 fn hunks(old: &[String], new: &[String]) -> Vec<Hunk> {
     let mut hunks = Vec::new();
     let (mut i, mut j) = (0, 0);
@@ -582,12 +635,31 @@ fn hunks(old: &[String], new: &[String]) -> Vec<Hunk> {
             hunks.extend((0..added).map(|n| Hunk {
                 at: i + n..i + n + 1,
                 lines: vec![new[j + n].clone()],
+                alike: false,
             }));
         } else {
-            hunks.push(Hunk {
-                at: i..i + removed,
-                lines: new[j..j + added].to_vec(),
-            });
+            let (mut a, mut b) = (0, 0);
+            let end = (removed, added);
+            for (x, y) in alike(&old[i..i + removed], &new[j..j + added])
+                .into_iter()
+                .chain([end])
+            {
+                if (a, b) != (x, y) {
+                    hunks.push(Hunk {
+                        at: i + a..i + x,
+                        lines: new[j + b..j + y].to_vec(),
+                        alike: false,
+                    });
+                }
+                if (x, y) != end {
+                    hunks.push(Hunk {
+                        at: i + x..i + x + 1,
+                        lines: vec![new[j + y].clone()],
+                        alike: true,
+                    });
+                }
+                (a, b) = (x + 1, y + 1);
+            }
         }
         i += removed + 1;
         j += added + 1;
@@ -1170,6 +1242,11 @@ fn check_program(pair: &Pair, dir: &Path, seen: &mut Seen) -> Result<(Vec<usize>
         seen,
         "other line ends",
         old.contains('\r') != new.contains('\r'),
+    );
+    note(
+        seen,
+        "alike lines paired in an unequal block",
+        pair.hunks.iter().any(|hunk| hunk.alike),
     );
     std::fs::write(dir.join("old.sh"), &old).unwrap();
     std::fs::write(dir.join("new.sh"), &new).unwrap();

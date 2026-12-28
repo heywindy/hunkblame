@@ -1,4 +1,4 @@
-"""Breaks a copy of the source in 13 ways; every break must turn its cases red.
+"""Breaks a copy of the source in 14 ways; every break must turn its cases red.
 
 Run from the repository root: python3 tests/mutants.py
 """
@@ -13,9 +13,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 COPIES = ROOT / "target" / "mutants"
 WORKERS = 4
+# Counts as case 9.
+NEIGHBOUR = "a_changed_line_and_a_new_line_next_to_it_have_causes_of_their_own"
 
 MUTANTS = [
-    ("no line pairing", "hunks.rs", "if o.len() == n.len() {", "if o.is_empty() && n.is_empty() {", [2, 3]),
+    ("no line pairing", "hunks.rs", "o.clone().zip(n.clone()).collect()", "Vec::new()", [2, 3]),
+    ("alike lines not paired", "hunks.rs", "} else if pair && few {", "} else if pair && few && o.is_empty() {", [9]),
     ("no grouping of dependent edits", "analyze.rs", "let cut = grouping.search().is_none();", "let cut = grouping.finish().is_none();", [4, 7, 8]),
     ("no search for pairs", "analyze.rs", "self.join_pairs()?;", "", [7]),
     ("unstable columns kept", "analyze.rs", "unstable.columns.extend(found);", "drop(found);", [5]),
@@ -35,15 +38,16 @@ MUTANTS = [
 
 
 def red_cases(copy):
-    """Runs the numbered cases on a copy; returns the red ones, or None if it does not build."""
+    """Runs the numbered cases and NEIGHBOUR on a copy; returns the red ones, or None if it does not build."""
     out = subprocess.run(
-        ["cargo", "test", "--quiet", "--jobs", "2", "--test", "cases", "case_", "--target-dir", "target"],
+        ["cargo", "test", "--quiet", "--jobs", "2", "--no-fail-fast", "--test", "cases", "--test", "findings",
+         "--target-dir", "target", "--", "case_", NEIGHBOUR],
         cwd=copy, capture_output=True, text=True,
     )
     if "test result:" not in out.stdout:
         print(out.stderr)
         return None
-    return sorted({int(n) for n in re.findall(r"^    case_(\d)_", out.stdout, re.M)})
+    return sorted({int(n or 9) for n in re.findall(rf"^    (?:case_(\d)_|{NEIGHBOUR})", out.stdout, re.M)})
 
 
 def attempt(copy, mutant):

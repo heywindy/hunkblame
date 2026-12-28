@@ -491,11 +491,13 @@ fn says_what_the_text_report_says_when_the_run_limit_is_too_low() {
 
 #[test]
 fn says_what_the_text_report_says_about_rows() {
-    let old = [
-        "1,a,1,x", "2,a,1,x", "4,a,1,x", "5,a,1,x", "5,a,2,x", "6,a,1,x", "7,a,1,x",
-    ];
-    let new = [
-        "1,a,2,y", "3,a,1,x", "4,a,1,x", "4,a,1,x", "5,a,1,x", "5,a,3,x", "6,a,2,x", "7,a,2,x",
+    let rows = [
+        vec![
+            "1,a,1,x", "2,a,1,x", "4,a,1,x", "5,a,1,x", "5,a,2,x", "6,a,1,x", "7,a,1,x",
+        ],
+        vec![
+            "1,a,2,y", "3,a,1,x", "4,a,1,x", "4,a,1,x", "5,a,1,x", "5,a,3,x", "6,a,2,x", "7,a,2,x",
+        ],
     ];
     let script = |rows: &[&str], end: &str| {
         let rows = rows.iter().map(|row| format!("{row} {end}\n"));
@@ -509,9 +511,13 @@ fn says_what_the_text_report_says_about_rows() {
         "  k=5, l=a  v: (2) -> (3)\n",
         "  and 2 more keys\n",
     ];
-    let (old, new) = (script(&old, "# old"), script(&new, "# new"));
+    let (old, new) = ("before ".repeat(5), "after ".repeat(5));
+    let (old, new) = (
+        script(&rows[0], &format!("# {old}")),
+        script(&rows[1], &format!("# {new}")),
+    );
     same_as_text(&old, &new, "k,l", "sed 's/ #.*//' {file}", "300", &parts);
-    let old: String = (0..30).map(|i| format!("{i},a\n")).collect();
+    let old: String = (0..30).map(|i| format!("{i},a a a\n")).collect();
     let new = old.replace('a', "b") + "30,b\n31,b\n";
     let run = "echo id,v; cat {file}";
     let parts = [
@@ -598,8 +604,8 @@ fn awkward_values_stay_in_their_cell() {
     for (value, shown) in cases {
         let quoted = value.replace('"', "\"\"");
         let new = format!("id,v\n1,\"{quoted}\"\n");
-        let report = markdown("id,v\n1,old\n", &new, CAT);
-        let line = format!("\n| `1` | `v` | `old` | {shown} |\n");
+        let report = markdown("id,v\n1,o l d\n", &new, CAT);
+        let line = format!("\n| `1` | `v` | `o l d` | {shown} |\n");
         assert!(report.ends_with(&line), "no {line} in\n{report}");
         let old = format!("id,v\n\"{quoted}\",0\n");
         let report = markdown(&old, &old.replace(",0", ",1"), CAT);
@@ -611,11 +617,11 @@ fn awkward_values_stay_in_their_cell() {
 #[test]
 fn awkward_names_stay_visible_and_on_their_line() {
     let dir = workspace("", "");
-    let old = "id,,\"x\ny\",\" z\"\n1,a,b,c\n";
-    let new = "id,,\"v\nw\",\"z \"\n1,b,b,c\n2,b,b,c\n";
+    let old = r#"printf 'id,,"x\ny"," z"\n1,a,b,c\n'"#;
+    let new = r#"printf 'id,,"v\nw","z "\n1,b,b,c\n2,b,b,c\n'"#;
     std::fs::write(dir.path().join("old"), old).unwrap();
     std::fs::write(dir.path().join("new\n### x"), new).unwrap();
-    let report = compare(dir.path(), "old", "new\n### x", "id", CAT);
+    let report = compare(dir.path(), "old", "new\n### x", "id", "sh {file}");
     for line in [
         r"Edit 1, `new\n### x:1`",
         r#"Columns removed: `x\ny`, `" z"`"#,
@@ -680,22 +686,15 @@ fn a_fence_is_longer_than_any_in_the_script() {
 
 #[test]
 fn at_most_five_keys_and_how_many_more() {
-    let rows = |v: usize, n: usize| -> String {
-        let rows = (1..=n).map(|i| format!("{i},{v}\n"));
-        "id,v\n".to_owned() + &rows.collect::<String>()
+    let script = |v: usize, n: usize| {
+        format!("echo id,v; for i in $(seq {n}); do echo $i,{v}; done; echo 3,3\n")
     };
-    let run = "sed 's/^#.*//' {file} | tr -s '\\n'";
     for (n, more) in [
         (5, ""),
         (6, "\nand 1 more key\n"),
         (7, "\nand 2 more keys\n"),
     ] {
-        let new = rows(2, n) + "3,3\n";
-        let report = markdown(
-            &(rows(1, n) + "3,3\n"),
-            &new.replace("id,v\n", "id,v\n\n"),
-            run,
-        );
+        let report = markdown(&script(1, n), &script(2, n), "sh {file}");
         let last = format!("| `5` | `v` | `1` | `2` |\n{more}");
         assert!(report.contains(&format!("({n} keys)")), "{report}");
         assert!(report.ends_with(&last), "no {last} in\n{report}");
@@ -748,15 +747,18 @@ fn long_lines_of_code_are_cut_where_they_differ() {
     };
     assert!(report.contains(&line("-", 1)), "{report}");
     assert!(report.contains(&line("+", 2)), "{report}");
-    let new = format!("-- one more line\n{}", old.replace("1 as w", "2 as w"));
-    let report = markdown(&old, &new, RUN);
-    let start = "select id, '";
-    let start = format!("{start}{} ...\n", "é".repeat(500 - start.len()));
-    let block = format!("\n- {start}+ -- one more line\n+ {start}```\n");
+    let run = "echo id,v; grep -c y {file} | sed 's/^/1,/'";
+    let [x, y] = ["x", "y"].map(|letter| letter.repeat(501));
+    let report = markdown(&x, &format!("-- one more line\n{y}"), run);
+    let block = format!(
+        "\n- {} ...\n+ -- one more line\n+ {} ...\n```\n",
+        &x[1..],
+        &y[1..]
+    );
     assert!(report.contains(&block), "{report}");
     let old = "x".repeat(500);
     let new = format!("{}y", "x".repeat(499));
-    let report = markdown(&old, &new, "echo id,v; grep -c y {file} | sed 's/^/1,/'");
+    let report = markdown(&old, &new, run);
     assert!(
         report.contains(&format!("\n- {old}\n+ {new}\n")),
         "{report}"

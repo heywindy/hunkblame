@@ -466,6 +466,24 @@ fn a_comment_has_no_effect_even_when_the_keys_are_random() {
     assert_eq!(json["overridden"], json!([]));
 }
 
+#[test]
+fn a_changed_line_and_a_new_line_next_to_it_have_causes_of_their_own() {
+    let old = "select id\nfrom orders\nwhere status = 'paid'\norder by id;\n";
+    let new = old.replace("= 'paid'", "in ('paid', 'settled')\n  and amount > 0");
+    let (text, json, _) = both(old, &new, RUN);
+    let causes = json["changes"].as_array().unwrap().iter();
+    let causes = causes.map(|c| json!([c["key"]["id"], c["kind"], c["cause"], c["hunks"]]));
+    assert_eq!(
+        causes.collect::<Vec<_>>(),
+        [
+            json!(["2", "removed", "one", [2]]),
+            json!(["3", "added", "one", [1]])
+        ],
+        "{text}"
+    );
+    assert_eq!(json["runs"], 6);
+}
+
 /// `read` skips a last line without a line feed, and only NEW has one there.
 #[test]
 fn a_line_added_at_the_end_brings_its_line_feed() {

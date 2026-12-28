@@ -6,6 +6,9 @@ use std::ops::Range;
 /// Most edits allowed; a set of edits is a `u64` with one bit each.
 pub const MAX_HUNKS: usize = 64;
 
+/// Most combinations of an old and a new line of a block that are compared.
+const MAX_COMBINATIONS: usize = 10_000;
+
 /// Lines without their newline.
 type Lines = Vec<Vec<u8>>;
 
@@ -74,6 +77,70 @@ fn content(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
+/// The words of a line: its longest runs of letters, digits and `_`.
+fn words(line: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(line)
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The length of the longest common subsequence of the words of two lines, or
+/// 0 if the lines are not alike: when that is less than half of the words of
+/// the line that has more.
+fn common_words(old: &[String], new: &[String]) -> usize {
+    let mut most = vec![0; new.len() + 1];
+    for a in old {
+        let mut corner = 0;
+        for (j, b) in new.iter().enumerate() {
+            let above = most[j + 1];
+            most[j + 1] = if a == b {
+                corner + 1
+            } else {
+                above.max(most[j])
+            };
+            corner = above;
+        }
+    }
+    let common = most[new.len()];
+    if 2 * common < old.len().max(new.len()) {
+        return 0;
+    }
+    common
+}
+
+/// Pairs alike lines of a block, by index. No two pairs cross, and all pairs
+/// together have the most words in common. Of several such ways it takes the
+/// one that pairs the first two lines, else one that skips the first old line,
+/// else one that skips the first new line, and so on with the lines after them.
+fn alike_pairs(old: &[Vec<u8>], new: &[Vec<u8>]) -> Vec<(usize, usize)> {
+    let words = |lines: &[Vec<u8>]| lines.iter().map(|line| words(line)).collect::<Vec<_>>();
+    let (old, new) = (words(old), words(new));
+    let mut common = vec![vec![0; new.len()]; old.len()];
+    let mut best = vec![vec![0; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            common[i][j] = common_words(&old[i], &new[j]);
+            let paired = common[i][j] + best[i + 1][j + 1];
+            best[i][j] = paired.max(best[i + 1][j]).max(best[i][j + 1]);
+        }
+    }
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() && j < new.len() {
+        if common[i][j] > 0 && common[i][j] + best[i + 1][j + 1] == best[i][j] {
+            pairs.push((i, j));
+            (i, j) = (i + 1, j + 1);
+        } else if best[i + 1][j] == best[i][j] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pairs
+}
+
 /// Finds the blocks of adjacent differing lines.
 fn blocks(old: &Lines, new: &Lines) -> Vec<(Range<usize>, Range<usize>)> {
     let old: Vec<&[u8]> = old.iter().map(|line| content(line)).collect();
@@ -94,11 +161,17 @@ fn blocks(old: &Lines, new: &Lines) -> Vec<(Range<usize>, Range<usize>)> {
 }
 
 impl Patch {
-    /// Numbers the edits of all files, in the order given.
+    /// Numbers the edits of all files, in the order given. If pairing alike
+    /// lines gives too many edits, it is not done in any file.
     pub fn new(files: Vec<Versions>) -> Result<Patch, String> {
         let mut patch = Patch::default();
         for file in files {
-            patch.add(file);
+            patch.add(file, true);
+        }
+        if patch.hunks.len() > MAX_HUNKS {
+            for (file, _) in std::mem::take(&mut patch).files {
+                patch.add(file, false);
+            }
         }
         match patch.hunks.len() {
             0..=MAX_HUNKS => Ok(patch),
@@ -108,12 +181,12 @@ impl Patch {
 
     /// Adds one file. A file that exists on one side only, or that is binary,
     /// is a single edit.
-    fn add(&mut self, file: Versions) {
+    fn add(&mut self, file: Versions, pair: bool) {
         let binary = |side: &Option<Vec<u8>>| side.as_ref().is_some_and(|text| text.contains(&0));
         let parts = match (&file.old, &file.new) {
             (old, new) if old == new => return,
             (Some(old), Some(new)) if !binary(&file.old) && !binary(&file.new) => {
-                Parts::Lines(self.diff(&file.path, old, new))
+                Parts::Lines(self.diff(&file.path, old, new, pair))
             }
             _ => {
                 let note = match (&file.old, &file.new) {
@@ -139,9 +212,11 @@ impl Patch {
         self.files.push((file, parts));
     }
 
-    /// Diffs two texts by line. A block with as many old as new lines becomes
-    /// one edit per line pair; any other block stays whole.
-    fn diff(&mut self, path: &str, old: &[u8], new: &[u8]) -> Vec<Segment> {
+    /// Diffs two texts by line. A block with as many old as new lines is split
+    /// into line pairs by position. In any other block alike lines are paired
+    /// if `pair` is set and there are not too many to compare. Each pair is an
+    /// edit, and so is what is left before, between or after pairs.
+    fn diff(&mut self, path: &str, old: &[u8], new: &[u8], pair: bool) -> Vec<Segment> {
         let (old_starts, new_starts) = (starts(old), starts(new));
         let (old, new) = (lines(old), lines(new));
         let mut segments = Vec::new();
@@ -149,12 +224,23 @@ impl Patch {
         for (o, n) in blocks(&old, &new) {
             segments.push(Segment::Same(old_starts[done]..old_starts[o.start]));
             done = o.end;
-            let pairs: Vec<(Range<usize>, Range<usize>)> = if o.len() == n.len() {
-                o.zip(n).map(|(i, j)| (i..i + 1, j..j + 1)).collect()
+            let few = self.hunks.len() <= MAX_HUNKS && o.len() * n.len() <= MAX_COMBINATIONS;
+            let pairs: Vec<(usize, usize)> = if o.len() == n.len() {
+                o.clone().zip(n.clone()).collect()
+            } else if pair && few {
+                let pairs = alike_pairs(&old[o.clone()], &new[n.clone()]).into_iter();
+                pairs.map(|(i, j)| (o.start + i, n.start + j)).collect()
             } else {
-                vec![(o, n)]
+                Vec::new()
             };
-            for (o, n) in pairs {
+            let mut parts = Vec::new();
+            let (mut i, mut j) = (o.start, n.start);
+            for (a, b) in pairs {
+                parts.extend([(i..a, j..b), (a..a + 1, b..b + 1)]);
+                (i, j) = (a + 1, b + 1);
+            }
+            parts.push((i..o.end, j..n.end));
+            for (o, n) in parts {
                 let old_bytes = old_starts[o.start]..old_starts[o.end];
                 let new_bytes = new_starts[n.start]..new_starts[n.end];
                 let same = |(a, b): (&Vec<u8>, &Vec<u8>)| content(a) == content(b);
@@ -330,9 +416,134 @@ mod tests {
         assert_eq!(mixed.hunks[0].old_start, 2);
     }
 
+    /// The edits between two texts whose lines are separated by `|`, written as
+    /// `old|lines>new|lines`.
+    fn edits(old: &str, new: &str) -> Vec<String> {
+        let text = |lines: &str| lines.replace('|', "\n") + "\n";
+        let join = |lines: &Lines| String::from_utf8(lines.join(&b'|')).unwrap();
+        let patch = patch(Some(&text(old)), Some(&text(new)));
+        let edits = patch.hunks.iter();
+        edits
+            .map(|hunk| format!("{}>{}", join(&hunk.old_lines), join(&hunk.new_lines)))
+            .collect()
+    }
+
     #[test]
-    fn only_equal_sized_blocks_are_split() {
-        assert_eq!(patch(Some("a\nb\n"), Some("c\nd\n")).hunks.len(), 2);
-        assert_eq!(patch(Some("a\nb\n"), Some("c\nd\ne\n")).hunks.len(), 1);
+    fn only_alike_lines_of_unequal_blocks_are_paired() {
+        assert_eq!(edits("a|b", "c|d"), ["a>c", "b>d"]);
+        assert_eq!(edits("a|b", "c|d|e"), ["a|b>c|d|e"]);
+        assert_eq!(edits(")", "(|)("), [")>(|)("]);
+    }
+
+    #[test]
+    fn a_changed_line_is_told_from_its_new_neighbours() {
+        let (paid, both) = (
+            "where status = 'paid'",
+            "where status in ('paid', 'settled')",
+        );
+        let amount = "  and amount > 0";
+        let changed = format!("{paid}>{both}");
+        let added = format!(">{amount}");
+        assert_eq!(
+            edits(paid, &format!("{both}|{amount}")),
+            [changed.clone(), added.clone()]
+        );
+        assert_eq!(
+            edits(paid, &format!("{amount}|{both}")),
+            [added, changed.clone()]
+        );
+        assert_eq!(
+            edits(&format!("{paid}|{amount}"), both),
+            [changed, format!("{amount}>")]
+        );
+        assert_eq!(edits("a 1|b 1", "a 2|x|b 2"), ["a 1>a 2", ">x", "b 1>b 2"]);
+    }
+
+    #[test]
+    fn of_equal_ways_the_first_one_counts() {
+        assert_eq!(edits("a 1", "a 2|a 3"), ["a 1>a 2", ">a 3"]);
+        assert_eq!(edits("a 1|a 2", "a 3"), ["a 1>a 3", "a 2>"]);
+        assert_eq!(edits("a 1|b 1", "b 2|a 2|c"), ["a 1>", "b 1>b 2", ">a 2|c"]);
+    }
+
+    #[test]
+    fn blocks_of_more_than_10000_combinations_stay_whole() {
+        let count = |o: usize, n: usize| {
+            let side = |first: &str, letter: &str, lines: usize| {
+                let rest = (1..lines).map(|i| format!("|{letter}{i}"));
+                first.to_owned() + &rest.collect::<String>()
+            };
+            edits(&side("a 1", "b", o), &side("a 2", "c", n)).len()
+        };
+        assert_eq!([count(125, 80), count(101, 99), count(101, 100)], [2, 2, 1]);
+    }
+
+    #[test]
+    fn lines_are_not_paired_when_that_gives_too_many_edits() {
+        let file = |blocks: usize| {
+            let text = |block: fn(usize) -> String| {
+                let blocks = (0..blocks).map(|i| format!("{}\nsame{i}\n", block(i)));
+                Some(blocks.collect::<String>().into_bytes())
+            };
+            Versions {
+                path: "f".to_owned(),
+                old: text(|i| format!("a{i} 1")),
+                new: text(|i| format!("a{i} 2\nb{i}")),
+            }
+        };
+        let count = |one, two| {
+            let patch = Patch::new(vec![file(one), file(two)]);
+            patch.map(|patch| patch.hunks.len())
+        };
+        assert_eq!(count(16, 16), Ok(64));
+        assert_eq!(count(16, 17), Ok(33));
+        assert_eq!(count(32, 32), Ok(64));
+        let message = "65 edits found, at most 64 allowed";
+        assert_eq!(count(32, 33), Err(message.to_owned()));
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_kept() {
+        let file = Versions {
+            path: "f".to_owned(),
+            old: Some(b"caf\xe9 1\n".to_vec()),
+            new: Some(b"x\ncaf\xe9 2\n".to_vec()),
+        };
+        let patch = Patch::new(vec![file]).unwrap();
+        let texts = [0, 1, 2, 3].map(|set| patch.apply(0, set).unwrap());
+        let expected: [&[u8]; 4] = [
+            b"caf\xe9 1\n",
+            b"x\ncaf\xe9 1\n",
+            b"caf\xe9 2\n",
+            b"x\ncaf\xe9 2\n",
+        ];
+        assert_eq!(texts, expected);
+    }
+
+    /// Makes the edits of each set in the old lines, from the last one up.
+    #[test]
+    fn every_set_of_edits_keeps_the_lines_in_order() {
+        let cases = [
+            ("s|a 1|b 1|c|t", "s|x|a 2|b 2|y|z|t", 4),
+            ("a 1|c|d|b 1", "a 2|b 2", 3),
+            ("a 1|s|b 1|c 1", "a 2|x|s|y|c 2|b 2|z", 5),
+        ];
+        for (old, new, count) in cases {
+            let text = |lines: &str| lines.replace('|', "\n") + "\n";
+            let patch = patch(Some(&text(old)), Some(&text(new)));
+            assert_eq!(patch.hunks.len(), count, "{old} {new}");
+            for set in 0..=patch.all() {
+                let mut lines = super::lines(text(old).as_bytes());
+                let hunks = patch.hunks.iter().enumerate().rev();
+                for (_, hunk) in hunks.filter(|(i, _)| set >> i & 1 == 1) {
+                    let start = hunk.old_start - 1;
+                    let end = start + hunk.old_lines.len();
+                    lines.splice(start..end, hunk.new_lines.clone());
+                }
+                let expected = String::from_utf8(lines.join(&b'\n')).unwrap() + "\n";
+                let actual = String::from_utf8(patch.apply(0, set).unwrap()).unwrap();
+                assert_eq!(actual, expected, "{old} {new} {set:b}");
+            }
+        }
     }
 }
