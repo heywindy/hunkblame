@@ -18,6 +18,8 @@ const MAX_LENGTH: usize = 65_000;
 const MAX_LINE: usize = 500;
 /// How much of what two lines share is printed before the first difference.
 const SHARED: usize = 100;
+/// Most backticks around a code span. Readers take a longer run for text.
+const MAX_FENCE: usize = 80;
 
 /// What the names of some groups mean.
 const JOINED: &str = "Edits joined by + count as one: some of them do not run without the others.";
@@ -43,10 +45,25 @@ fn quoted(text: &str) -> String {
     }
 }
 
-/// Text as a code span.
+/// Text as code in HTML, with every sign as a number. The comment before an `@`
+/// keeps readers from making a link of an address.
+fn html(text: &str) -> String {
+    let number = |c: char| match c {
+        '@' => "<!-- -->&#64;".to_owned(),
+        _ if c.is_ascii_punctuation() => format!("&#{};", u32::from(c)),
+        _ => c.to_string(),
+    };
+    let numbers: String = text.chars().map(number).collect();
+    format!("<code>{numbers}</code>")
+}
+
+/// Text as a code span, or as HTML when it has too many backticks for one.
 fn code(text: &str) -> String {
     let text = quoted(text);
     let fence = "`".repeat(backticks(&text) + 1);
+    if fence.len() > MAX_FENCE {
+        return html(&text);
+    }
     let space = if text.starts_with('`') || text.ends_with('`') {
         " "
     } else {
@@ -56,18 +73,14 @@ fn code(text: &str) -> String {
 }
 
 /// Text as code inside a table, where a pipe needs a backslash even in a code
-/// span. Programs disagree on a pipe that has a backslash in front already, so
-/// such a text is written in HTML, with every sign as a number.
+/// span. Readers disagree on a pipe that has a backslash in front already, so
+/// such a text is written in HTML.
 fn cell(text: &str) -> String {
-    if !text.contains("\\|") {
-        return code(text).replace('|', "\\|");
+    if text.contains("\\|") {
+        html(&quoted(text))
+    } else {
+        code(text).replace('|', "\\|")
     }
-    let number = |c: char| match c.is_ascii_punctuation() {
-        true => format!("&#{};", u32::from(c)),
-        false => c.to_string(),
-    };
-    let numbers: String = quoted(text).chars().map(number).collect();
-    format!("<code>{numbers}</code>")
 }
 
 /// Starts with a capital letter.

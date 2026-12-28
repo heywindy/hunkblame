@@ -593,6 +593,7 @@ fn awkward_values_stay_in_their_cell() {
         (r"C:\", r"`C:\`"),
         (r"a\|b", "<code>a&#92;&#124;b</code>"),
         (r"<i>\|", "<code>&#60;i&#62;&#92;&#124;</code>"),
+        (r"a@b\|", "<code>a<!-- -->&#64;b&#92;&#124;</code>"),
     ];
     for (value, shown) in cases {
         let quoted = value.replace('"', "\"\"");
@@ -636,6 +637,18 @@ fn the_errors_of_trial_runs_stay_in_code() {
     let report = markdown(&old, &new, run);
     let list = "\n### Trial runs that failed\n\n- Only edit 2: ``@octocat: `w` | #3``\n";
     assert!(report.contains(list), "{report}");
+}
+
+#[test]
+fn too_many_backticks_for_a_code_span() {
+    let head = |count: usize| format!("id,v{}|a@b\n1,2\n", "`".repeat(count));
+    let report = markdown(&head(79), &head(80), CAT);
+    let fence = "`".repeat(80);
+    let short = format!("\nColumns removed: {fence}v{}|a@b{fence}\n", &fence[1..]);
+    assert!(report.contains(&short), "{report}");
+    let long = format!("v{}&#124;a<!-- -->&#64;b", "&#96;".repeat(80));
+    let long = format!("\nColumns added: <code>{long}</code>\n");
+    assert!(report.ends_with(&long), "{report}");
 }
 
 #[test]
