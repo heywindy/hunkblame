@@ -466,6 +466,23 @@ fn a_comment_has_no_effect_even_when_the_keys_are_random() {
     assert_eq!(json["overridden"], json!([]));
 }
 
+/// `read` skips a last line without a line feed, and only NEW has one there.
+#[test]
+fn a_line_added_at_the_end_brings_its_line_feed() {
+    let old = "a 1\nb 2\nc 3";
+    let new = "a 5\nb 2\nc 3\nd 4\n";
+    let run = "echo id,v; while read k v; do echo $k,$v; done < {file}";
+    let (text, json, _) = both(old, new, run);
+    assert!(
+        text.ends_with(
+            "\nbecause of #2 (2 keys)\n  #2 new.sql:4\n    + d 4\n  id=c  added (1 row)\n  \
+             id=d  added (1 row)\n"
+        ),
+        "{text}"
+    );
+    assert_eq!(json["changes"].as_array().unwrap().len(), 3);
+}
+
 #[test]
 fn a_masked_edit_is_shown_with_its_lines() {
     let old = "select 1 as id, 5\n+ 0\nas v\n;\n";

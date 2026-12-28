@@ -27,10 +27,12 @@ pub struct Hunk {
     pub note: Option<&'static str>,
 }
 
-/// A stretch of a file: lines both versions share, or an edit by index.
+/// A stretch of a file, in bytes, so that each line brings its own end along.
 enum Segment {
-    Same(Lines),
-    Edit(usize),
+    /// Lines that both versions share, taken from the old one.
+    Same(Range<usize>),
+    /// An edit by index, and its lines in the old and in the new version.
+    Edit(usize, Range<usize>, Range<usize>),
 }
 
 /// How a file is put together from edits.
@@ -55,6 +57,15 @@ fn lines(text: &[u8]) -> Lines {
         lines.pop();
     }
     lines
+}
+
+/// Where the lines of a text start, and where the last one ends.
+fn starts(text: &[u8]) -> Vec<usize> {
+    let mut starts = vec![0];
+    for line in text.split_inclusive(|b| *b == b'\n') {
+        starts.push(starts[starts.len() - 1] + line.len());
+    }
+    starts
 }
 
 /// A line without its carriage return, so that a file saved with other line
@@ -131,11 +142,12 @@ impl Patch {
     /// Diffs two texts by line. A block with as many old as new lines becomes
     /// one edit per line pair; any other block stays whole.
     fn diff(&mut self, path: &str, old: &[u8], new: &[u8]) -> Vec<Segment> {
+        let (old_starts, new_starts) = (starts(old), starts(new));
         let (old, new) = (lines(old), lines(new));
         let mut segments = Vec::new();
         let mut done = 0;
         for (o, n) in blocks(&old, &new) {
-            segments.push(Segment::Same(old[done..o.start].to_vec()));
+            segments.push(Segment::Same(old_starts[done]..old_starts[o.start]));
             done = o.end;
             let pairs: Vec<(Range<usize>, Range<usize>)> = if o.len() == n.len() {
                 o.zip(n).map(|(i, j)| (i..i + 1, j..j + 1)).collect()
@@ -143,12 +155,14 @@ impl Patch {
                 vec![(o, n)]
             };
             for (o, n) in pairs {
+                let old_bytes = old_starts[o.start]..old_starts[o.end];
+                let new_bytes = new_starts[n.start]..new_starts[n.end];
                 let same = |(a, b): (&Vec<u8>, &Vec<u8>)| content(a) == content(b);
                 if o.len() == n.len() && old[o.clone()].iter().zip(&new[n.clone()]).all(same) {
-                    segments.push(Segment::Same(old[o].to_vec()));
+                    segments.push(Segment::Same(old_bytes));
                     continue;
                 }
-                segments.push(Segment::Edit(self.hunks.len()));
+                segments.push(Segment::Edit(self.hunks.len(), old_bytes, new_bytes));
                 self.hunks.push(Hunk {
                     path: path.to_owned(),
                     old_start: o.start + 1,
@@ -159,7 +173,7 @@ impl Patch {
                 });
             }
         }
-        segments.push(Segment::Same(old[done..].to_vec()));
+        segments.push(Segment::Same(old_starts[done]..old_starts[old.len()]));
         segments
     }
 
@@ -177,7 +191,8 @@ impl Patch {
 
     /// File number `file` with the edits in `set` applied, or `None` when it
     /// does not exist in that version. No edits gives the old file and all
-    /// edits the new one, byte for byte.
+    /// edits the new one, byte for byte. A last line without a line feed gets
+    /// one when another line follows it.
     pub fn apply(&self, file: usize, set: u64) -> Option<Vec<u8>> {
         let (versions, parts) = &self.files[file];
         let segments = match parts {
@@ -187,24 +202,17 @@ impl Patch {
             Parts::Whole(_) => return versions.old.clone(),
             Parts::Lines(segments) => segments,
         };
+        let (old, new) = (versions.old.as_ref()?, versions.new.as_ref()?);
         let mut text = Vec::new();
         for segment in segments {
             let lines = match segment {
-                Segment::Same(lines) => lines,
-                Segment::Edit(i) if set >> i & 1 == 1 => &self.hunks[*i].new_lines,
-                Segment::Edit(i) => &self.hunks[*i].old_lines,
+                Segment::Edit(i, _, lines) if set >> i & 1 == 1 => &new[lines.clone()],
+                Segment::Same(lines) | Segment::Edit(_, lines, _) => &old[lines.clone()],
             };
-            for line in lines {
-                text.extend_from_slice(line);
+            if !lines.is_empty() && text.last().is_some_and(|end| *end != b'\n') {
                 text.push(b'\n');
             }
-        }
-        if !versions
-            .old
-            .as_ref()
-            .is_some_and(|old| old.ends_with(b"\n"))
-        {
-            text.pop();
+            text.extend_from_slice(lines);
         }
         Some(text)
     }
@@ -247,6 +255,59 @@ mod tests {
                 if patch.all() != 0 {
                     assert_eq!(text(patch.all()).as_deref(), *new, "{old:?} {new:?}");
                 }
+            }
+        }
+    }
+
+    /// Edit 1 is in the first line and edit 2 at the end of the file, except for
+    /// a last line that both versions share, which ends as in the old one.
+    #[test]
+    fn the_last_line_ends_as_where_it_comes_from() {
+        for (o, n) in [("", ""), ("", "\n"), ("\n", ""), ("\n", "\n")] {
+            let cases = [
+                (
+                    "added",
+                    format!("a\nb{o}"),
+                    format!("x\nb\nc{n}"),
+                    [format!("x\nb{o}"), format!("a\nb\nc{n}")],
+                ),
+                (
+                    "deleted",
+                    format!("a\nb\nc{o}"),
+                    format!("x\nb{n}"),
+                    [format!("x\nb\nc{o}"), "a\nb\n".to_owned()],
+                ),
+                (
+                    "changed",
+                    format!("a\nb\nc{o}"),
+                    format!("x\nb\nd{n}"),
+                    [format!("x\nb\nc{o}"), format!("a\nb\nd{n}")],
+                ),
+                (
+                    "shared",
+                    format!("a\nb\nc{o}"),
+                    format!("x\ny\nc{n}"),
+                    [format!("x\nb\nc{o}"), format!("a\ny\nc{o}")],
+                ),
+                (
+                    "blank and added",
+                    format!("a\nb{o}"),
+                    "x\nb\n\n".to_owned(),
+                    [format!("x\nb{o}"), "a\nb\n\n".to_owned()],
+                ),
+                (
+                    "blank and deleted",
+                    "a\nb\n\n".to_owned(),
+                    format!("x\nb{n}"),
+                    ["x\nb\n\n".to_owned(), "a\nb\n".to_owned()],
+                ),
+            ];
+            for (what, old, new, alone) in cases {
+                let patch = patch(Some(&old), Some(&new));
+                let text = |set| String::from_utf8(patch.apply(0, set).unwrap()).unwrap();
+                assert_eq!(patch.hunks.len(), 2, "{what}: {old:?} {new:?}");
+                assert_eq!([text(1), text(2)], alone, "{what}: {old:?} {new:?}");
+                assert_eq!([text(0), text(3)], [old, new], "{what}");
             }
         }
     }
