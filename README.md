@@ -142,6 +142,40 @@ Paths after the revision limit what counts as an edit, as in
 `--git main models/ ':!models/old'`. All other files stay as they are now in
 every run.
 
+### In a pull request
+
+`--format md` prints the same report as Markdown, to paste into a GitHub
+comment. With the files of the first example:
+
+```sh
+sed 's/amount > 0/amount >= 0/' old.sql > small.sql
+hunkblame old.sql small.sql --key id --format md \
+  --run 'sqlite3 -csv -header shop.db < {file}'
+```
+
+````markdown
+**1 change, 1 edit, 4 runs**
+
+hunkblame ran the code with each edit applied alone and with each edit left out, to find which edit changed which row. Rows are matched by `id`.
+
+### Because of edit 1 (1 key)
+
+Edit 1, `small.sql:6`
+
+```diff
+-   and amount > 0;
++   and amount >= 0;
+```
+
+| `id` | What changed | Before | After |
+| --- | --- | --- | --- |
+| `2` | added | 0 rows | 1 row |
+````
+
+Names and values are printed as code, so that `@name` or `#3` in your data
+becomes no mention and no link. A report too long for one comment loses whole
+sections from the end, and its last line says how many.
+
 ### Options
 
 | Option | Meaning |
@@ -149,7 +183,8 @@ every run.
 | `--git REV [PATH]...` | Take the edits from git instead of two files. |
 | `--key id[,col]` | Columns that identify a row. Several rows may share a key. |
 | `--run CMD` | Shell command that prints CSV with a header line. |
-| `--json` | The full report as JSON. |
+| `--format md` | The report as Markdown, for a pull request. |
+| `--json` | The full report as JSON, short for `--format json`. |
 | `--timeout 60` | Seconds allowed for each run. |
 | `--max-runs 300` | Most runs of the command. |
 
@@ -171,6 +206,9 @@ Exit code: 0 no change, 1 changed, 2 error, like `diff`.
 | overridden | The edit does something alone or when left out, but no reported change needs it. |
 | unexplained | The edit does not run alone or cannot be left out, and `--max-runs` was too low to find out why. |
 | trial runs that failed | Which combinations did not run, and the first error of each. |
+
+Characters that cannot be seen are written out: a space that does not break
+appears as `\u{a0}`.
 
 ## Cost and limits
 
