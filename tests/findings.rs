@@ -84,6 +84,26 @@ fn an_edit_that_adds_a_random_column_has_an_effect() {
     assert_eq!(code, Some(1));
 }
 
+#[test]
+fn columns_named_after_the_time_are_not_blamed_on_an_edit() {
+    let old = spaced(&[
+        "true",
+        "n=$(cat n 2>/dev/null || echo 1)",
+        "echo $((n + 1)) > n",
+        "echo id,v,c$n; echo 1,x,0",
+    ]);
+    let new = old.replacen("true", "true # hello", 1);
+    let (text, json, code) = both(&old, &new, "sh {file}");
+    assert_eq!(json["columns"], json!([]));
+    assert_eq!(json["no_effect"], json!([1]));
+    assert_eq!(json["unstable_columns"].as_array().unwrap().len(), 4);
+    assert!(
+        text.starts_with("0 changes, 1 edit, 4 runs\nignored columns, "),
+        "{text}"
+    );
+    assert_eq!(code, Some(0));
+}
+
 /// The third edit needs the second one, which needs nothing; the first and the
 /// fourth have nothing to do with them.
 #[test]

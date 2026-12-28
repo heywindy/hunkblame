@@ -25,7 +25,7 @@ MUTANTS = [
     ("no leave-one-out test", "analyze.rs", "if !without.as_ref().is_some_and(|view| reached(view, unit)) {", "if without.is_none() {", [2, 3]),
     ("repeated keys overwrite", "table.rs", "table.rows.entry(key).or_default().push(row);", "table.rows.insert(key, vec![row]);", [5]),
     ("cells not compared", "analyze.rs", ".filter(|(_, (x, y))| x != y)", ".filter(|(_, (x, y))| x != y && x.is_empty() && y.is_empty())", [2, 4]),
-    ("no_effect tested one way", "analyze.rs", "if same(&alone, &old) && same(&without, &new) {", "if same(&alone, &old) {", [1]),
+    ("no_effect tested one way", "analyze.rs", "if unchanged(&alone, &old) && unchanged(&without, &new) {", "if unchanged(&alone, &old) {", [1]),
     ("zero rows is an error", "table.rs", "return Ok(Table::default());", 'return Err("empty".into());', [3]),
     ("masked keys dropped", "analyze.rs", "masked.extend(sorted(hidden)", "masked.extend(Vec::<Key>::new()", [1, 3]),
     ("added compared by content", "analyze.rs", "if !without.as_ref().is_some_and(|view| reached(view, unit)) {",

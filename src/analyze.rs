@@ -155,6 +155,9 @@ fn keys<'a>(tables: impl IntoIterator<Item = &'a Table>) -> HashSet<&'a Key> {
 #[derive(Default)]
 struct Unstable {
     columns: BTreeSet<String>,
+    /// Those of the columns that only one of the two runs has, such as a
+    /// column named after the time.
+    passing: BTreeSet<String>,
     keys: HashSet<Key>,
 }
 
@@ -166,9 +169,11 @@ impl Unstable {
         for (a, b) in pairs {
             if let (Some(x), Some(y)) = (&a.columns, &b.columns) {
                 let lone = |c: &&String| !(x.contains(c) && y.contains(c));
-                let lone = x.iter().chain(y).filter(lone).cloned();
-                unstable.columns.extend(lone);
+                unstable
+                    .passing
+                    .extend(x.iter().chain(y).filter(lone).cloned());
             }
+            unstable.columns.extend(unstable.passing.iter().cloned());
             let columns = unstable.stable_columns(a);
             let (x, y) = (a.view(&columns), b.view(&columns));
             for key in keys([*a, *b]) {
@@ -200,18 +205,17 @@ impl Unstable {
         stable.cloned().collect()
     }
 
-    /// Whether two outputs match in the names of their columns and in their
-    /// rows, leaving out the unstable columns and the keys that `ignored` names.
-    fn same(&self, a: &Table, b: &Table, ignored: impl Fn(&Key) -> bool) -> bool {
-        if let (Some(x), Some(y)) = (&a.columns, &b.columns) {
-            if x.iter().collect::<BTreeSet<_>>() != y.iter().collect() {
-                return false;
-            }
-        }
-        let columns = self.stable_columns(a);
-        let (x, y) = (a.view(&columns), b.view(&columns));
-        let mut keys = keys([a, b]).into_iter();
-        keys.all(|key| ignored(key) || x.same(&y, key))
+    /// Whether a column that comes and goes is no reason to call outputs
+    /// different. If there are such columns, that also holds for every column
+    /// that neither version prints.
+    fn passes(&self, name: &String, versions: &[&[String]]) -> bool {
+        let known = versions.iter().any(|columns| columns.contains(name));
+        self.passing.contains(name) || !self.passing.is_empty() && !known
+    }
+
+    /// The same for a key and unstable keys.
+    fn ignores(&self, key: &Key, versions: &HashSet<&Key>) -> bool {
+        self.keys.contains(key) || !self.keys.is_empty() && !versions.contains(key)
     }
 }
 
@@ -649,30 +653,39 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
         }
     }
 
-    let one_sided = missing(&old_columns, &new_columns).into_iter();
-    let one_sided = one_sided.map(|name| (name, false));
-    let one_sided = one_sided.chain(
-        missing(&new_columns, &old_columns)
-            .into_iter()
-            .map(|name| (name, true)),
-    );
-    let mut one_sided: Vec<(&String, bool, Vec<usize>, Vec<usize>)> = one_sided
-        .map(|(name, added)| (name, added, Vec::new(), Vec::new()))
+    let removed = missing(&old_columns, &new_columns).into_iter();
+    let added = missing(&new_columns, &old_columns).into_iter();
+    let mut one_sided: Vec<(&String, bool, Vec<usize>, Vec<usize>)> = removed
+        .map(|name| (name, false, Vec::new(), Vec::new()))
+        .chain(added.map(|name| (name, true, Vec::new(), Vec::new())))
+        .filter(|(name, ..)| !unstable.passing.contains(*name))
         .collect();
 
+    let versions = [old_columns.as_slice(), &new_columns];
+    let names = |table: &Table| -> Option<BTreeSet<String>> {
+        let columns = table.columns.as_ref()?.iter();
+        let lasting = columns.filter(|name| !unstable.passes(name, &versions));
+        Some(lasting.cloned().collect())
+    };
     let ends = keys([&old, &new]);
-    let ignored =
-        |key: &Key| unstable.keys.contains(key) || !unstable.keys.is_empty() && !ends.contains(key);
+    let same = |a: &Table, b: &Table| {
+        if let (Some(x), Some(y)) = (names(a), names(b)) {
+            if x != y {
+                return false;
+            }
+        }
+        let columns = unstable.stable_columns(a);
+        let (x, y) = (a.view(&columns), b.view(&columns));
+        let mut keys = keys([a, b]).into_iter();
+        keys.all(|key| unstable.ignores(key, &ends) || x.same(&y, key))
+    };
     let mut no_effect = Vec::new();
     let mut masked = Vec::new();
     for (g, group) in groups.iter().enumerate() {
         let alone = runner.table(*group).ok();
         let without = runner.table(all & !group).ok();
-        let same = |t: &Option<Table>, end: &Table| {
-            let matches = |t: &Table| unstable.same(t, end, ignored);
-            t.as_ref().is_some_and(matches)
-        };
-        if same(&alone, &old) && same(&without, &new) {
+        let unchanged = |t: &Option<Table>, end: &Table| t.as_ref().is_some_and(|t| same(t, end));
+        if unchanged(&alone, &old) && unchanged(&without, &new) {
             no_effect.push(g);
         }
         for (name, added, enough, needed) in &mut one_sided {
@@ -687,7 +700,7 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
         let views: Vec<View> = tables.iter().map(|t| t.view(&compared)).collect();
         let hidden = keys(tables.iter().copied().chain([&new]))
             .into_iter()
-            .filter(|key| !changed.contains(*key) && !ignored(key))
+            .filter(|key| !changed.contains(*key) && !unstable.ignores(key, &ends))
             .filter(|key| views.iter().any(|view| !view.same(&new_view, key)));
         masked.extend(sorted(hidden).into_iter().map(|key| (g, key)));
         let alone = alone.as_ref().map(|t| t.view(&compared));
