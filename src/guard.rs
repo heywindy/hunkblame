@@ -92,7 +92,7 @@ fn wait(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>> {
             return Ok(None);
         }
         let pause = waited / 20;
-        std::thread::sleep(pause.clamp(Duration::from_millis(1), Duration::from_millis(50)));
+        std::thread::sleep(pause.clamp(Duration::from_micros(100), Duration::from_millis(50)));
     }
 }
 
