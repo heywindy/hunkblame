@@ -135,6 +135,15 @@ fn send(signal: &str, target: &str) {
     assert!(kill.unwrap().success());
 }
 
+/// Whether an interrupt can end a program. It cannot when a script runs the
+/// tests in the background: such programs ignore it, and so do all they start.
+fn interrupts_arrive() -> bool {
+    let out = Command::new("sh")
+        .args(["-c", "kill -INT $$; echo ignored"])
+        .output();
+    out.unwrap().stdout.is_empty()
+}
+
 /// Ends hunkblame, or its whole group, with a signal while two runs hang.
 fn ended_by(signal: &str, number: i32, group: bool, run: &str) -> Place {
     let place = Place::new();
@@ -151,7 +160,9 @@ fn ended_by(signal: &str, number: i32, group: bool, run: &str) -> Place {
 
 #[test]
 fn interrupt_of_the_whole_group() {
-    ended_by("INT", 2, true, HANG);
+    if interrupts_arrive() {
+        ended_by("INT", 2, true, HANG);
+    }
 }
 
 #[test]
@@ -187,6 +198,9 @@ fn sigkill_in_the_first_moments() {
 
 #[test]
 fn ctrl_c_typed_in_a_terminal() {
+    if !interrupts_arrive() {
+        return;
+    }
     let place = Place::new();
     let call = "old.sql new.sql --key id --jobs 2 --run \"$(cat run)\"";
     std::fs::write(place.dir.path().join("run"), HANG).unwrap();
@@ -232,6 +246,9 @@ fn commands_that_ignore_signals() {
 
 #[test]
 fn commands_can_cancel_a_query() {
+    if !interrupts_arrive() {
+        return;
+    }
     for signal in [("TERM", 15), ("KILL", 9)] {
         let place = ended_by(signal.0, signal.1, false, CAREFUL);
         assert_eq!(place.lines("cancelled").len(), 2);

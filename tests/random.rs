@@ -14,15 +14,9 @@ use std::ops::Range;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const PAIRS: u64 = 2000;
-/// The pairs that are done by then are in good time. After it the machine is busy, or too slow.
-const SOON: Duration = Duration::from_secs(30);
-/// Past this time the test gives up and fails.
-const LATE: Duration = Duration::from_secs(60);
-/// Each of them keeps one process busy at a time.
-const THREADS: usize = 3;
 const SAMPLE: u64 = 40;
 const AT_LEAST: usize = 20;
 const RUN: &str = ". {file}";
@@ -118,8 +112,6 @@ const COVERAGE: &[&str] = &[
 
 /// Counted, but not required: the search of the program may take another order.
 const OTHER_GROUPS: &str = "other groups than the search here finds";
-const DONE: &str = "pairs";
-const DONE_SOON: &str = "pairs in good time";
 
 /// The labels that a pair reached.
 type Seen = BTreeSet<&'static str>;
@@ -1219,15 +1211,11 @@ fn check_program(pair: &Pair, dir: &Path, seen: &mut Seen) -> Result<(Vec<usize>
     }
 }
 
-/// Checks pairs until none or no time is left or one fails, and counts what they reached.
-fn work(
-    next: &AtomicU64,
-    failed: &AtomicBool,
-    start: Instant,
-) -> Result<BTreeMap<&'static str, usize>, String> {
+/// Checks pairs until none is left or one fails, and counts what they reached.
+fn work(next: &AtomicU64, failed: &AtomicBool) -> Result<BTreeMap<&'static str, usize>, String> {
     let dir = tempfile::tempdir().unwrap();
     let mut counts = BTreeMap::new();
-    while !failed.load(Relaxed) && start.elapsed() < LATE {
+    while !failed.load(Relaxed) {
         let seed = next.fetch_add(1, Relaxed);
         if seed > PAIRS {
             break;
@@ -1246,10 +1234,6 @@ fn work(
                 "{message}\nrun only this pair with\n\
                  HUNKBLAME_SEED={seed} cargo test --test random -- --nocapture"
             ));
-        }
-        seen.insert(DONE);
-        if start.elapsed() < SOON {
-            seen.insert(DONE_SOON);
         }
         for label in seen {
             *counts.entry(label).or_default() += 1;
@@ -1271,10 +1255,12 @@ fn random_pairs_follow_the_rules() {
         );
     }
     let (next, failed, start) = (AtomicU64::new(1), AtomicBool::new(false), Instant::now());
+    let cores = std::thread::available_parallelism().map_or(4, usize::from);
+    let threads = cores.div_ceil(2);
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     std::thread::scope(|scope| {
-        let start = |_| scope.spawn(|| work(&next, &failed, start));
-        let workers: Vec<_> = (0..THREADS).map(start).collect();
+        let start = |_| scope.spawn(|| work(&next, &failed));
+        let workers: Vec<_> = (0..threads).map(start).collect();
         for worker in workers {
             match worker.join().unwrap() {
                 Ok(part) => part
@@ -1284,17 +1270,11 @@ fn random_pairs_follow_the_rules() {
             }
         }
     });
-    let seconds = start.elapsed().as_secs_f64();
     let count = |label: &str| counts.get(label).copied().unwrap_or_default();
-    for label in COVERAGE.iter().chain(&[OTHER_GROUPS, DONE_SOON, DONE]) {
+    for label in COVERAGE.iter().chain(&[OTHER_GROUPS]) {
         println!("{:5} {label}", count(label));
     }
-    println!("{seconds:5.1} s");
-    let done = count(DONE);
-    assert!(
-        done as u64 == PAIRS,
-        "only {done} of {PAIRS} pairs in {seconds:.0} s: too busy"
-    );
+    println!("{PAIRS} pairs in {:.1} s", start.elapsed().as_secs_f64());
     let rare: Vec<&&str> = COVERAGE.iter().filter(|l| count(l) < AT_LEAST).collect();
     assert!(
         rare.is_empty(),
