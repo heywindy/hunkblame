@@ -1,34 +1,60 @@
-//! Splits the difference between two scripts into numbered edits.
+//! Splits the difference between two versions into numbered edits.
 
 use similar::{Algorithm, DiffTag};
 use std::ops::Range;
 
-/// Most edits a script may have; a set of edits is a `u64` with one bit each.
+/// Most edits allowed; a set of edits is a `u64` with one bit each.
 pub const MAX_HUNKS: usize = 64;
+
+/// Lines without their newline.
+type Lines = Vec<Vec<u8>>;
+
+/// A file in both versions, `None` where it does not exist.
+pub struct Versions {
+    pub path: String,
+    pub old: Option<Vec<u8>>,
+    pub new: Option<Vec<u8>>,
+}
 
 /// One edit: old lines replaced by new lines. Line numbers start at 1.
 pub struct Hunk {
+    pub path: String,
     pub old_start: usize,
-    pub old_lines: Vec<Vec<u8>>,
+    pub old_lines: Lines,
     pub new_start: usize,
-    pub new_lines: Vec<Vec<u8>>,
+    pub new_lines: Lines,
+    /// `new file`, `deleted file` or `binary file` when the edit is a whole file.
+    pub note: Option<&'static str>,
 }
 
-/// A stretch of the script: lines both versions share, or an edit by index.
+/// A stretch of a file: lines both versions share, or an edit by index.
 enum Segment {
-    Same(Vec<Vec<u8>>),
+    Same(Lines),
     Edit(usize),
 }
 
-/// Both versions of a script, as shared lines and edits.
-pub struct Script {
-    pub hunks: Vec<Hunk>,
-    segments: Vec<Segment>,
+/// How a file is put together from edits.
+enum File {
+    /// Shared lines and edits. The flags tell which version ends with a newline.
+    Lines {
+        segments: Vec<Segment>,
+        old_newline: bool,
+        new_newline: bool,
+    },
+    /// One edit that swaps the whole file.
+    Whole { edit: usize, versions: Versions },
 }
 
-/// Splits a file into lines without their newline.
-fn lines(text: &[u8]) -> Vec<Vec<u8>> {
-    let mut lines: Vec<Vec<u8>> = text.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect();
+/// Both versions of the files that differ, as shared lines and edits.
+#[derive(Default)]
+pub struct Patch {
+    pub hunks: Vec<Hunk>,
+    files: Vec<File>,
+}
+
+/// Splits a file into lines.
+fn lines(text: &[u8]) -> Lines {
+    let mut lines: Lines = text.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect();
     if lines.last().is_some_and(Vec::is_empty) {
         lines.pop();
     }
@@ -52,52 +78,91 @@ fn blocks(old: &[Vec<u8>], new: &[Vec<u8>]) -> Vec<(Range<usize>, Range<usize>)>
     blocks
 }
 
-impl Script {
-    /// Diffs two versions by line. A block with as many old as new lines
-    /// becomes one edit per line pair; any other block stays whole.
-    pub fn diff(old: &[u8], new: &[u8]) -> Result<Script, String> {
-        let (old, new) = (lines(old), lines(new));
-        let mut script = Script {
-            hunks: Vec::new(),
-            segments: Vec::new(),
+impl Patch {
+    /// Numbers the edits of all files, in the order given.
+    pub fn new(files: Vec<Versions>) -> Result<Patch, String> {
+        let mut patch = Patch::default();
+        for file in files {
+            patch.add(file);
+        }
+        match patch.hunks.len() {
+            0..=MAX_HUNKS => Ok(patch),
+            count => Err(format!("{count} edits found, at most {MAX_HUNKS} allowed")),
+        }
+    }
+
+    /// Adds one file. A file that exists on one side only, or that is binary,
+    /// is a single edit.
+    fn add(&mut self, file: Versions) {
+        let binary = |side: &Option<Vec<u8>>| side.as_ref().is_some_and(|text| text.contains(&0));
+        let file = match (&file.old, &file.new) {
+            (old, new) if old == new => return,
+            (Some(old), Some(new)) if !binary(&file.old) && !binary(&file.new) => {
+                self.diff(&file.path, old, new)
+            }
+            _ => {
+                let note = match (&file.old, &file.new) {
+                    _ if binary(&file.old) || binary(&file.new) => "binary file",
+                    (None, _) => "new file",
+                    _ => "deleted file",
+                };
+                let show = |side: &Option<Vec<u8>>| match side {
+                    Some(text) if note != "binary file" => lines(text),
+                    _ => Vec::new(),
+                };
+                self.hunks.push(Hunk {
+                    path: file.path.clone(),
+                    old_start: 1,
+                    old_lines: show(&file.old),
+                    new_start: 1,
+                    new_lines: show(&file.new),
+                    note: Some(note),
+                });
+                File::Whole {
+                    edit: self.hunks.len() - 1,
+                    versions: file,
+                }
+            }
         };
+        self.files.push(file);
+    }
+
+    /// Diffs two texts by line. A block with as many old as new lines becomes
+    /// one edit per line pair; any other block stays whole.
+    fn diff(&mut self, path: &str, old_text: &[u8], new_text: &[u8]) -> File {
+        let (old, new) = (lines(old_text), lines(new_text));
+        let mut segments = Vec::new();
         let mut done = 0;
         for (o, n) in blocks(&old, &new) {
-            script.same(&old[done..o.start]);
+            segments.push(Segment::Same(old[done..o.start].to_vec()));
             done = o.end;
-            if o.len() == n.len() {
-                for (i, j) in o.zip(n) {
-                    script.edit(&old, i..i + 1, &new, j..j + 1);
-                }
+            let pairs: Vec<(Range<usize>, Range<usize>)> = if o.len() == n.len() {
+                o.zip(n).map(|(i, j)| (i..i + 1, j..j + 1)).collect()
             } else {
-                script.edit(&old, o, &new, n);
+                vec![(o, n)]
+            };
+            for (o, n) in pairs {
+                if old[o.clone()] == new[n.clone()] {
+                    segments.push(Segment::Same(old[o].to_vec()));
+                    continue;
+                }
+                segments.push(Segment::Edit(self.hunks.len()));
+                self.hunks.push(Hunk {
+                    path: path.to_owned(),
+                    old_start: o.start + 1,
+                    old_lines: old[o].to_vec(),
+                    new_start: n.start + 1,
+                    new_lines: new[n].to_vec(),
+                    note: None,
+                });
             }
         }
-        script.same(&old[done..]);
-        if script.hunks.len() > MAX_HUNKS {
-            let count = script.hunks.len();
-            return Err(format!("{count} edits found, at most {MAX_HUNKS} allowed"));
+        segments.push(Segment::Same(old[done..].to_vec()));
+        File::Lines {
+            segments,
+            old_newline: old_text.ends_with(b"\n"),
+            new_newline: new_text.ends_with(b"\n"),
         }
-        Ok(script)
-    }
-
-    /// Appends lines both versions share.
-    fn same(&mut self, lines: &[Vec<u8>]) {
-        self.segments.push(Segment::Same(lines.to_vec()));
-    }
-
-    /// Appends an edit, or shared lines when both sides turn out equal.
-    fn edit(&mut self, old: &[Vec<u8>], o: Range<usize>, new: &[Vec<u8>], n: Range<usize>) {
-        if old[o.clone()] == new[n.clone()] {
-            return self.same(&old[o]);
-        }
-        self.segments.push(Segment::Edit(self.hunks.len()));
-        self.hunks.push(Hunk {
-            old_start: o.start + 1,
-            old_lines: old[o].to_vec(),
-            new_start: n.start + 1,
-            new_lines: new[n].to_vec(),
-        });
     }
 
     /// The set holding every edit.
@@ -105,10 +170,26 @@ impl Script {
         (0..self.hunks.len()).fold(0, |set, i| set | 1 << i)
     }
 
-    /// The old version with the edits in `set` applied.
-    pub fn apply(&self, set: u64) -> Vec<u8> {
+    /// File number `file` with the edits in `set` applied, or `None` when it
+    /// does not exist in that version. No edits gives the old file and all
+    /// edits the new one, byte for byte.
+    pub fn apply(&self, file: usize, set: u64) -> Option<Vec<u8>> {
+        let (segments, newline) = match &self.files[file] {
+            File::Whole { edit, versions } if set >> edit & 1 == 1 => return versions.new.clone(),
+            File::Whole { versions, .. } => return versions.old.clone(),
+            File::Lines {
+                segments,
+                new_newline,
+                ..
+            } if set != 0 && set == self.all() => (segments, *new_newline),
+            File::Lines {
+                segments,
+                old_newline,
+                ..
+            } => (segments, *old_newline),
+        };
         let mut text = Vec::new();
-        for segment in &self.segments {
+        for segment in segments {
             let lines = match segment {
                 Segment::Same(lines) => lines,
                 Segment::Edit(i) if set >> i & 1 == 1 => &self.hunks[*i].new_lines,
@@ -119,6 +200,67 @@ impl Script {
                 text.push(b'\n');
             }
         }
-        text
+        if !newline {
+            text.pop();
+        }
+        Some(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A patch of one file.
+    fn patch(old: Option<&str>, new: Option<&str>) -> Patch {
+        let bytes = |text: &str| text.as_bytes().to_vec();
+        Patch::new(vec![Versions {
+            path: "f".to_owned(),
+            old: old.map(bytes),
+            new: new.map(bytes),
+        }])
+        .unwrap()
+    }
+
+    #[test]
+    fn no_edits_and_all_edits_give_the_files_back() {
+        let texts = [
+            None,
+            Some(""),
+            Some("a"),
+            Some("a\n"),
+            Some("a\n\n"),
+            Some("\n"),
+            Some("a\r\nb"),
+            Some("x\ny\nz\n"),
+            Some("x\nz\ny"),
+            Some("bin\0ary"),
+        ];
+        for old in texts {
+            for new in texts.iter().filter(|new| **new != old) {
+                let patch = patch(old, *new);
+                let text = |set| patch.apply(0, set).map(|t| String::from_utf8(t).unwrap());
+                assert_eq!(text(0).as_deref(), old, "{old:?} {new:?}");
+                if patch.all() != 0 {
+                    assert_eq!(text(patch.all()).as_deref(), *new, "{old:?} {new:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_on_one_side_only_is_one_edit() {
+        let added = patch(None, Some("a\nb\n"));
+        assert_eq!(added.hunks.len(), 1);
+        assert_eq!(added.hunks[0].note, Some("new file"));
+        assert_eq!(added.hunks[0].new_lines.len(), 2);
+        let deleted = patch(Some("a\nb\n"), None);
+        assert_eq!(deleted.hunks[0].note, Some("deleted file"));
+    }
+
+    #[test]
+    fn only_equal_sized_blocks_are_split() {
+        assert_eq!(patch(Some("a\nb\n"), Some("c\nd\n")).hunks.len(), 2);
+        assert_eq!(patch(Some("a\nb\n"), Some("c\nd\ne\n")).hunks.len(), 1);
     }
 }

@@ -1,22 +1,34 @@
-//! Runs the script with a chosen set of edits and remembers the output.
+//! Runs the script with a chosen set of edits and keeps the output on disk.
 
-use crate::hunks::Script;
+use crate::hunks::Patch;
 use crate::table::Table;
 use std::collections::HashMap;
-use std::io::{Read, Seek, Write};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::rc::Rc;
 use std::time::{Duration, Instant};
+use tempfile::TempDir;
 
-/// Runs versions of one script.
+/// Most bytes of a command's error output that are kept.
+const MAX_ERRORS: u64 = 8192;
+
+/// How a version is put in place before a run.
+pub enum Place {
+    /// As one file with this name; its path replaces `{file}` in the command.
+    File { name: String },
+}
+
+/// Runs versions of the script.
 pub struct Runner<'a> {
-    script: &'a Script,
+    patch: &'a Patch,
+    place: Place,
     command: String,
-    suffix: String,
-    pub key: Vec<String>,
     timeout: Duration,
-    memory: HashMap<u64, Option<Rc<Table>>>,
+    pub key: Vec<String>,
+    dir: TempDir,
+    known: HashMap<u64, Result<PathBuf, String>>,
     pub runs: usize,
 }
 
@@ -51,90 +63,135 @@ fn wait(child: &mut Child, timeout: Duration) -> std::io::Result<Option<ExitStat
     }
 }
 
+/// The end of a command's error output.
+fn last_errors(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(MAX_ERRORS);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).trim_end().to_owned())
+}
+
+impl Place {
+    /// Writes the version with the edits in `set` into `dir`. Returns the
+    /// command to run and the directory to run it in, if not the current one.
+    fn put(
+        &self,
+        patch: &Patch,
+        set: u64,
+        dir: &Path,
+        command: &str,
+    ) -> std::io::Result<(String, Option<PathBuf>)> {
+        match self {
+            Place::File { name } => {
+                let path = dir.join(name);
+                std::fs::write(&path, patch.apply(0, set).unwrap_or_default())?;
+                let path = quote(&path.to_string_lossy());
+                Ok((command.replace("{file}", &path), None))
+            }
+        }
+    }
+}
+
 impl<'a> Runner<'a> {
-    /// `command` is given to `sh -c` with `{file}` replaced by the script's path.
+    /// `command` is given to `sh -c`.
     pub fn new(
-        script: &'a Script,
+        patch: &'a Patch,
+        place: Place,
         command: String,
-        suffix: String,
         key: Vec<String>,
         timeout: Duration,
-    ) -> Runner<'a> {
-        Runner {
-            script,
+    ) -> Result<Runner<'a>, String> {
+        let dir = tempfile::Builder::new().prefix("hunkblame-").tempdir();
+        Ok(Runner {
+            patch,
+            place,
             command,
-            suffix,
-            key,
             timeout,
-            memory: HashMap::new(),
+            key,
+            dir: dir.map_err(|e| format!("cannot create a temporary directory: {e}"))?,
+            known: HashMap::new(),
             runs: 0,
-        }
+        })
     }
 
     /// The set holding every edit.
     pub fn all(&self) -> u64 {
-        self.script.all()
+        self.patch.all()
     }
 
-    /// Runs the script with the edits in `set`, always starting a new process.
-    pub fn fresh(&mut self, set: u64) -> Result<Table, String> {
-        self.runs += 1;
-        self.execute(set).map_err(|e| e.trim_end().to_owned())
-    }
-
-    /// Starts the command, waits for it and reads its output as a table.
-    fn execute(&self, set: u64) -> Result<Table, String> {
+    /// Runs one version. Returns where its CSV is, or why it does not run.
+    fn execute(&self, set: u64, number: usize) -> Result<PathBuf, String> {
         let io = |e: std::io::Error| format!("cannot run the command: {e}");
-        let mut file = tempfile::Builder::new()
-            .prefix("hunkblame-")
-            .suffix(&self.suffix)
-            .tempfile()
-            .map_err(io)?;
-        file.write_all(&self.script.apply(set)).map_err(io)?;
-        let path = quote(&file.path().to_string_lossy());
-        let mut stdout = tempfile::tempfile().map_err(io)?;
-        let mut stderr = tempfile::tempfile().map_err(io)?;
+        let name = |suffix: &str| self.dir.path().join(format!("{number}{suffix}"));
+        let (work, output, errors) = (name(""), name(".csv"), name(".err"));
+        std::fs::create_dir(&work).map_err(io)?;
+        let put = self.place.put(self.patch, set, &work, &self.command);
+        let (command, dir) = put.map_err(io)?;
         let mut child = Command::new("sh")
-            .args(["-c", &self.command.replace("{file}", &path)])
+            .args(["-c", &command])
+            .current_dir(dir.as_deref().unwrap_or(Path::new(".")))
             .stdin(Stdio::null())
-            .stdout(stdout.try_clone().map_err(io)?)
-            .stderr(stderr.try_clone().map_err(io)?)
+            .stdout(File::create(&output).map_err(io)?)
+            .stderr(File::create(&errors).map_err(io)?)
             .process_group(0)
             .spawn()
             .map_err(io)?;
         let status = wait(&mut child, self.timeout).map_err(io)?;
-        let mut errors = Vec::new();
-        stderr.rewind().map_err(io)?;
-        stderr.read_to_end(&mut errors).map_err(io)?;
-        let errors = String::from_utf8_lossy(&errors);
-        match status {
-            None => {
-                let seconds = self.timeout.as_secs();
-                return Err(format!("no result after {seconds} s\n{errors}"));
+        let problem = match status {
+            None => Some(format!("no result after {} s", self.timeout.as_secs())),
+            Some(status) if !status.success() => Some(status.to_string()),
+            Some(_) => Table::read(&output, &self.key).err(),
+        };
+        let result = match problem {
+            None => Ok(output),
+            Some(problem) => {
+                let errors = last_errors(&errors).map_err(io)?;
+                let _ = std::fs::remove_file(&output);
+                Err(format!("{problem}\n{errors}").trim_end().to_owned())
             }
-            Some(status) if !status.success() => return Err(format!("{status}\n{errors}")),
-            Some(_) => {}
-        }
-        let mut output = Vec::new();
-        stdout.rewind().map_err(io)?;
-        stdout.read_to_end(&mut output).map_err(io)?;
-        Table::parse(&output, &self.key).map_err(|e| format!("{e}\n{errors}"))
+        };
+        let _ = std::fs::remove_file(&errors);
+        let _ = std::fs::remove_dir_all(&work);
+        result
     }
 
-    /// Remembers `table` as the output for `set`.
-    pub fn remember(&mut self, set: u64, table: Table) -> Rc<Table> {
-        let table = Rc::new(table);
-        self.memory.insert(set, Some(table.clone()));
-        table
+    /// Runs each version once, in a new process, and returns the results in order.
+    fn execute_all(&mut self, sets: &[u64]) -> Vec<Result<PathBuf, String>> {
+        let first = self.runs;
+        self.runs += sets.len();
+        let numbered = sets.iter().enumerate();
+        numbered
+            .map(|(i, set)| self.execute(*set, first + i))
+            .collect()
     }
 
-    /// The output for `set`, or `None` when that version does not run.
-    pub fn get(&mut self, set: u64) -> Option<Rc<Table>> {
-        if let Some(known) = self.memory.get(&set) {
-            return known.clone();
-        }
-        let table = self.fresh(set).ok().map(Rc::new);
-        self.memory.insert(set, table.clone());
-        table
+    /// Runs the versions that have not run yet.
+    pub fn fill(&mut self, sets: &[u64]) {
+        let mut missing = sets.to_vec();
+        missing.sort_unstable();
+        missing.dedup();
+        missing.retain(|set| !self.known.contains_key(set));
+        let results = self.execute_all(&missing);
+        self.known.extend(missing.into_iter().zip(results));
+    }
+
+    /// Whether this version runs.
+    pub fn works(&mut self, set: u64) -> bool {
+        self.fill(&[set]);
+        self.known[&set].is_ok()
+    }
+
+    /// The output of this version, or why it does not run.
+    pub fn table(&mut self, set: u64) -> Result<Table, String> {
+        self.fill(&[set]);
+        Table::read(self.known[&set].as_ref().map_err(String::clone)?, &self.key)
+    }
+
+    /// The outputs of new runs of versions that have already run.
+    pub fn again(&mut self, sets: &[u64]) -> Vec<Result<Table, String>> {
+        let results = self.execute_all(sets).into_iter();
+        results.map(|r| Table::read(&r?, &self.key)).collect()
     }
 }

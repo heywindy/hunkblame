@@ -12,7 +12,7 @@ mod table;
 
 use clap::Parser;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -40,6 +40,20 @@ struct Args {
     timeout: u64,
 }
 
+/// Whether a path is a pipe made by the shell, as in `<(git show main:q.sql)`.
+fn is_pipe(path: &Path) -> bool {
+    path.starts_with("/dev") || path.starts_with("/proc")
+}
+
+/// The name for the script when it runs: that of a real file with an
+/// extension if there is one, so that the command recognises its type.
+fn script_name(old: &Path, new: &Path) -> String {
+    let real = [new, old].into_iter().filter(|path| !is_pipe(path));
+    let named = real.filter(|path| path.extension().is_some());
+    let name = named.filter_map(Path::file_name).next();
+    name.map_or("script".into(), |name| name.to_string_lossy().into_owned())
+}
+
 /// Reads both scripts, analyses them and returns the report and whether anything changed.
 fn hunkblame(args: Args) -> Result<(String, bool), String> {
     let read = |path: &PathBuf| {
@@ -48,19 +62,22 @@ fn hunkblame(args: Args) -> Result<(String, bool), String> {
     if !args.run.contains("{file}") {
         return Err("--run must contain {file}".to_owned());
     }
-    let script = hunks::Script::diff(&read(&args.old)?, &read(&args.new)?)?;
-    let suffix = [&args.new, &args.old]
-        .iter()
-        .find_map(|path| path.extension())
-        .map(|ext| format!(".{}", ext.to_string_lossy()))
-        .unwrap_or_default();
+    let shown = [&args.new, &args.old].into_iter().find(|p| !is_pipe(p));
+    let patch = hunks::Patch::new(vec![hunks::Versions {
+        path: shown.map_or(String::new(), |p| p.display().to_string()),
+        old: Some(read(&args.old)?),
+        new: Some(read(&args.new)?),
+    }])?;
+    let place = run::Place::File {
+        name: script_name(&args.old, &args.new),
+    };
     let timeout = Duration::from_secs(args.timeout);
-    let runner = run::Runner::new(&script, args.run, suffix, args.key, timeout);
+    let runner = run::Runner::new(&patch, place, args.run, args.key, timeout)?;
     let analysis = analyze::analyze(runner)?;
     let text = if args.json {
-        report::json(&script, &analysis)
+        report::json(&patch, &analysis)
     } else {
-        report::text(&script, &analysis)
+        report::text(&patch, &analysis)
     };
     Ok((text, analysis.changed()))
 }

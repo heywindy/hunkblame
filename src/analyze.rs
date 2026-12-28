@@ -1,18 +1,16 @@
 //! Works out which edits are enough, and which are needed, for each change.
 
 use crate::run::Runner;
-use crate::table::{Key, Table};
-use std::cmp::Ordering;
+use crate::table::{Key, Table, View};
 use std::collections::{BTreeSet, HashSet};
-use std::rc::Rc;
 
-/// What changed at a key.
+/// What changed at a key. A cell is given by its place in `shared_columns`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Added,
     Removed,
     Count,
-    Cell(String),
+    Cell(usize),
     Rows,
 }
 
@@ -20,8 +18,8 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Count(usize),
-    Cell(Option<String>),
-    Rows(Vec<Vec<Option<String>>>),
+    Cell(String),
+    Rows(Vec<Vec<String>>),
 }
 
 /// Which groups of edits explain a change. Groups are given by index.
@@ -45,15 +43,19 @@ pub struct Change {
     pub cause: Cause,
 }
 
-/// Everything the report shows.
+/// Everything the reports show.
+#[derive(Default)]
 pub struct Analysis {
     pub key_columns: Vec<String>,
+    /// The columns that are compared: in both versions, stable, not in the key.
     pub shared_columns: Vec<String>,
     pub only_old: Vec<String>,
     pub only_new: Vec<String>,
     pub groups: Vec<Vec<usize>>,
     pub changes: Vec<Change>,
+    /// Groups that change nothing, alone or with the others.
     pub no_effect: Vec<usize>,
+    /// A group, and a key that ends up unchanged although the group acts on it.
     pub masked: Vec<(usize, Key)>,
     pub unstable_columns: Vec<String>,
     pub unstable_keys: Vec<Key>,
@@ -67,40 +69,39 @@ impl Analysis {
     }
 }
 
-/// The outputs with one group applied alone and with it taken out.
-struct Trial {
-    alone: Option<Rc<Table>>,
-    without: Option<Rc<Table>>,
+/// A change before its cause is known, with the groups found so far.
+struct Unit {
+    key: Key,
+    kind: Kind,
+    old: Value,
+    new: Value,
+    enough: Vec<usize>,
+    needed: Vec<usize>,
 }
 
-/// Orders key values as numbers when both are numbers, numbers first.
-fn compare_keys(a: &Key, b: &Key) -> Ordering {
-    let number = |s: &String| s.parse::<f64>().ok().filter(|n| n.is_finite());
-    let one = |(a, b): (&String, &String)| match (number(a), number(b)) {
-        (Some(x), Some(y)) => x.total_cmp(&y).then_with(|| a.cmp(b)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => a.cmp(b),
+/// What key values are sorted by: numbers first, by size, then text.
+fn order(key: &Key) -> Vec<(bool, i64, String)> {
+    let rank = |s: &String| match s.parse::<f64>() {
+        Ok(n) if n.is_finite() => {
+            let bits = n.to_bits() as i64;
+            (false, bits ^ (((bits >> 63) as u64) >> 1) as i64)
+        }
+        _ => (true, 0),
     };
-    a.iter()
-        .zip(b)
-        .map(one)
-        .find(|o| o.is_ne())
-        .unwrap_or(Ordering::Equal)
+    let ranked = key.iter().map(|s| (rank(s), s.clone()));
+    ranked.map(|((text, n), s)| (text, n, s)).collect()
 }
 
-/// Every key found in any of the tables, in order.
-fn keys<'a>(tables: impl IntoIterator<Item = &'a Table>) -> Vec<Key> {
-    let all: HashSet<&Key> = tables.into_iter().flat_map(|t| t.rows.keys()).collect();
-    let mut all: Vec<Key> = all.into_iter().cloned().collect();
-    all.sort_by(compare_keys);
-    all
+/// Copies keys out in order.
+fn sorted<'a>(keys: impl IntoIterator<Item = &'a Key>) -> Vec<Key> {
+    let mut keys: Vec<Key> = keys.into_iter().cloned().collect();
+    keys.sort_by_cached_key(order);
+    keys
 }
 
-/// The columns of a table that are not in `except`.
-fn columns_except(table: &Table, except: &BTreeSet<String>) -> Vec<String> {
-    let columns = table.columns.iter().flatten();
-    columns.filter(|c| !except.contains(*c)).cloned().collect()
+/// Every key found in any of the tables.
+fn keys<'a>(tables: impl IntoIterator<Item = &'a Table>) -> HashSet<&'a Key> {
+    tables.into_iter().flat_map(Table::keys).collect()
 }
 
 /// The columns and keys that differ between two runs of the same version.
@@ -111,48 +112,57 @@ struct Unstable {
 }
 
 impl Unstable {
-    /// Adds what differs between `a` and `b`. A column goes before a key does:
-    /// a key is unstable only if its row count differs, or if its rows still
-    /// differ once the unstable columns are gone.
-    fn add(&mut self, a: &Table, b: &Table) {
-        if let (Some(x), Some(y)) = (&a.columns, &b.columns) {
-            let lone = |c: &&String| !(x.contains(c) && y.contains(c));
-            self.columns.extend(x.iter().chain(y).filter(lone).cloned());
-        }
-        let keys = keys([a, b]);
-        for key in &keys {
-            if a.count(key) != b.count(key) {
-                self.keys.insert(key.clone());
-                continue;
+    /// Compares pairs of runs. Columns go first: a key is unstable only if its
+    /// row count differs, or if its rows still differ without those columns.
+    fn find(pairs: &[(&Table, &Table)]) -> Unstable {
+        let mut unstable = Unstable::default();
+        for (a, b) in pairs {
+            if let (Some(x), Some(y)) = (&a.columns, &b.columns) {
+                let lone = |c: &&String| !(x.contains(c) && y.contains(c));
+                let lone = x.iter().chain(y).filter(lone).cloned();
+                unstable.columns.extend(lone);
             }
-            for column in columns_except(a, &self.columns) {
-                let column = [column];
-                if a.select(key, &column) != b.select(key, &column) {
-                    self.columns.extend(column);
+            let columns = unstable.stable_columns(a);
+            let (x, y) = (a.view(&columns), b.view(&columns));
+            for key in keys([*a, *b]) {
+                if x.count(key) != y.count(key) {
+                    unstable.keys.insert(key.clone());
+                } else if !x.same(&y, key) {
+                    let differs = |c: &&String| {
+                        let column = std::slice::from_ref(*c);
+                        !a.view(column).same(&b.view(column), key)
+                    };
+                    let found: Vec<String> = columns.iter().filter(differs).cloned().collect();
+                    unstable.columns.extend(found);
                 }
             }
         }
-        let stable = columns_except(a, &self.columns);
-        for key in keys {
-            if a.select(&key, &stable) != b.select(&key, &stable) {
-                self.keys.insert(key);
-            }
+        for (a, b) in pairs {
+            let columns = unstable.stable_columns(a);
+            let (x, y) = (a.view(&columns), b.view(&columns));
+            let differ = keys([*a, *b]).into_iter().filter(|k| !x.same(&y, k));
+            unstable.keys.extend(differ.cloned());
         }
+        unstable
+    }
+
+    /// The columns of a table that are not unstable.
+    fn stable_columns(&self, table: &Table) -> Vec<String> {
+        let columns = table.columns.iter().flatten();
+        let stable = columns.filter(|c| !self.columns.contains(*c));
+        stable.cloned().collect()
     }
 
     /// Whether two outputs match in columns and rows, leaving out what is unstable.
     fn same(&self, a: &Table, b: &Table) -> bool {
-        let columns = columns_except(a, &self.columns);
-        if a.columns.is_some() && b.columns.is_some() {
-            let set = |c: &[String]| c.iter().cloned().collect::<BTreeSet<_>>();
-            if set(&columns) != set(&columns_except(b, &self.columns)) {
-                return false;
-            }
+        let (x, y) = (self.stable_columns(a), self.stable_columns(b));
+        let set = |columns: &[String]| columns.iter().cloned().collect::<BTreeSet<_>>();
+        if a.columns.is_some() && b.columns.is_some() && set(&x) != set(&y) {
+            return false;
         }
-        keys([a, b])
-            .iter()
-            .filter(|key| !self.keys.contains(*key))
-            .all(|key| a.select(key, &columns) == b.select(key, &columns))
+        let (x, y) = (a.view(&x), b.view(&x));
+        let mut keys = keys([a, b]).into_iter();
+        keys.all(|key| self.keys.contains(key) || x.same(&y, key))
     }
 }
 
@@ -171,7 +181,7 @@ fn needed_by(runner: &mut Runner, i: usize, count: usize) -> u64 {
         let before = set;
         for j in &order {
             let smaller = set & !(1 << j);
-            if smaller != set && runner.get(smaller).is_some() {
+            if smaller != set && runner.works(smaller) {
                 set = smaller;
             }
         }
@@ -186,8 +196,9 @@ fn group(runner: &mut Runner) -> Vec<Vec<usize>> {
     let all = runner.all();
     let count = all.count_ones() as usize;
     let mut groups: Vec<u64> = (0..count).map(|i| 1 << i).collect();
+    runner.fill(&groups);
     for i in 0..count {
-        if runner.get(1 << i).is_some() {
+        if runner.works(1 << i) {
             continue;
         }
         let set = needed_by(runner, i, count);
@@ -195,7 +206,9 @@ fn group(runner: &mut Runner) -> Vec<Vec<usize>> {
         groups = apart;
         groups.push(joined.iter().fold(0, |a, b| a | b));
     }
-    if groups.iter().any(|g| runner.get(all & !g).is_none()) {
+    let without: Vec<u64> = groups.iter().map(|g| all & !g).collect();
+    runner.fill(&without);
+    if without.iter().any(|set| !runner.works(*set)) {
         groups = vec![all];
     }
     groups.sort_by_key(|g| g.trailing_zeros());
@@ -204,44 +217,45 @@ fn group(runner: &mut Runner) -> Vec<Vec<usize>> {
 }
 
 /// The changes at `key`, each with its old and new value.
-fn units(old: &Table, new: &Table, key: &Key, columns: &[String]) -> Vec<(Kind, Value, Value)> {
-    let kinds = match (old.count(key), new.count(key)) {
-        (0, _) => vec![Kind::Added],
-        (_, 0) => vec![Kind::Removed],
-        (1, 1) => columns.iter().cloned().map(Kind::Cell).collect(),
-        (n, m) if n == m => vec![Kind::Rows],
-        _ => vec![Kind::Count],
+fn units(old: &View, new: &View, key: &Key) -> Vec<(Kind, Value, Value)> {
+    let owned = |row: &Vec<Option<&str>>| -> Vec<String> {
+        let cells = row.iter().map(|c| c.unwrap_or_default().to_owned());
+        cells.collect()
     };
-    kinds
-        .into_iter()
-        .filter_map(|kind| {
-            let before = value(old, key, &kind, columns);
-            let after = value(new, key, &kind, columns);
-            (before != after).then_some((kind, before, after))
-        })
-        .collect()
+    let (before, after) = (old.rows(key), new.rows(key));
+    let count = |kind| vec![(kind, Value::Count(before.len()), Value::Count(after.len()))];
+    match (before.as_slice(), after.as_slice()) {
+        ([], _) => count(Kind::Added),
+        (_, []) => count(Kind::Removed),
+        ([x], [y]) => {
+            let cells = owned(x).into_iter().zip(owned(y)).enumerate();
+            cells
+                .filter(|(_, (x, y))| x != y)
+                .map(|(i, (x, y))| (Kind::Cell(i), Value::Cell(x), Value::Cell(y)))
+                .collect()
+        }
+        (x, y) if x.len() != y.len() => count(Kind::Count),
+        (x, y) if x == y => Vec::new(),
+        (x, y) => {
+            let rows = |rows: &[Vec<Option<&str>>]| Value::Rows(rows.iter().map(owned).collect());
+            vec![(Kind::Rows, rows(x), rows(y))]
+        }
+    }
 }
 
-/// The value that a change of this kind is about. A cell has one only when the
-/// key has a single row; otherwise the rows themselves stand in for it, which
-/// never equals a cell.
-fn value(table: &Table, key: &Key, kind: &Kind, columns: &[String]) -> Value {
-    let owned = |columns: &[String]| {
-        let rows = table.select(key, columns).into_iter();
-        rows.map(|row| row.into_iter().map(|c| c.map(str::to_owned)).collect())
-            .collect::<Vec<Vec<Option<String>>>>()
-    };
-    match kind {
-        Kind::Added | Kind::Removed | Kind::Count => Value::Count(table.count(key)),
-        Kind::Rows => Value::Rows(owned(columns)),
-        Kind::Cell(column) => {
-            let mut rows = owned(std::slice::from_ref(column));
-            if rows.len() == 1 {
-                Value::Cell(rows.remove(0).remove(0))
-            } else {
-                Value::Rows(rows)
-            }
+/// Whether an output has the new value of a change.
+fn reached(output: &View, unit: &Unit) -> bool {
+    match (&unit.kind, &unit.new) {
+        (_, Value::Count(n)) => output.count(&unit.key) == *n,
+        (Kind::Cell(column), Value::Cell(new)) => output.cell(&unit.key, *column) == Some(new),
+        (_, Value::Rows(new)) => {
+            let rows = output.rows(&unit.key).into_iter();
+            let known = rows.map(|row| row.into_iter().collect::<Option<Vec<&str>>>());
+            known.eq(new
+                .iter()
+                .map(|row| Some(row.iter().map(String::as_str).collect())))
         }
+        _ => false,
     }
 }
 
@@ -255,43 +269,40 @@ fn cause(enough: Vec<usize>, needed: Vec<usize>) -> Cause {
     }
 }
 
+/// The columns in `these` that are missing from `others`.
+fn missing(these: &[String], others: &[String]) -> Vec<String> {
+    let lone = these.iter().filter(|c| !others.contains(c));
+    lone.cloned().collect()
+}
+
 /// Runs the script as often as needed and explains every change.
+///
+/// The old and the new version run first and once more at the very end. A
+/// column that follows the clock then differs between the two runs whenever it
+/// could have differed anywhere in between.
 pub fn analyze(mut runner: Runner) -> Result<Analysis, String> {
     let all = runner.all();
-    let mut unstable = Unstable::default();
-    let mut ends = Vec::new();
-    if all != 0 {
-        for (name, set) in [("old", 0), ("new", all)] {
-            let failed = |e| format!("the {name} version does not run: {e}");
-            let first = runner.fresh(set).map_err(failed)?;
-            let second = runner.fresh(set).map_err(failed)?;
-            unstable.add(&first, &second);
-            ends.push(runner.remember(set, first));
-        }
-    } else {
-        ends = vec![Rc::default(), Rc::default()];
+    if all == 0 {
+        return Ok(Analysis::default());
     }
-    let (old, new) = (ends[0].clone(), ends[1].clone());
-
+    let failed = |name, e| format!("the {name} version does not run: {e}");
+    runner.fill(&[0, all]);
+    let old = runner.table(0).map_err(|e| failed("old", e))?;
+    let new = runner.table(all).map_err(|e| failed("new", e))?;
     let groups = group(&mut runner);
-    let trials: Vec<Trial> = groups
-        .iter()
-        .map(|g| Trial {
-            alone: runner.get(bits(g)),
-            without: runner.get(all & !bits(g)),
-        })
-        .collect();
+    let again = runner.again(&[0, all]).into_iter().zip(["old", "new"]);
+    let again = again.map(|(table, name)| {
+        table.map_err(|e| format!("the {name} version ran once, then failed: {e}"))
+    });
+    let again: Vec<Table> = again.collect::<Result<_, _>>()?;
+    let unstable = Unstable::find(&[(&old, &again[0]), (&new, &again[1])]);
+    drop(again);
 
-    let old_columns = old.columns.clone().or(new.columns.clone());
-    let new_columns = new.columns.clone().or(old.columns.clone());
-    let (old_columns, new_columns) = (
-        old_columns.unwrap_or_default(),
-        new_columns.unwrap_or_default(),
-    );
-    let missing = |from: &[String], columns: &[String]| -> Vec<String> {
-        let lone = columns.iter().filter(|c| !from.contains(c));
-        lone.cloned().collect()
+    let columns = |table: &Table, other: &Table| {
+        let known = table.columns.clone().or(other.columns.clone());
+        known.unwrap_or_default()
     };
+    let (old_columns, new_columns) = (columns(&old, &new), columns(&new, &old));
     let compared: Vec<String> = old_columns
         .iter()
         .filter(|c| new_columns.contains(c))
@@ -299,62 +310,72 @@ pub fn analyze(mut runner: Runner) -> Result<Analysis, String> {
         .cloned()
         .collect();
 
-    let tried = trials.iter().flat_map(|t| [&t.alone, &t.without]);
-    let tables = tried.flatten().chain([&old, &new]).map(Rc::as_ref);
+    let (old_view, new_view) = (old.view(&compared), new.view(&compared));
     let mut changes = Vec::new();
-    let mut masked = Vec::new();
-    for key in keys(tables) {
+    let mut changed = HashSet::new();
+    for key in sorted(keys([&old, &new])) {
         if unstable.keys.contains(&key) {
             continue;
         }
-        let units = units(&old, &new, &key, &compared);
-        if units.is_empty() {
-            let end = new.select(&key, &compared);
-            let differs = |t: &Option<Rc<Table>>| {
-                t.as_ref().is_some_and(|t| t.select(&key, &compared) != end)
-            };
-            let hidden = trials.iter().enumerate();
-            let hidden = hidden.filter(|(_, t)| differs(&t.alone) || differs(&t.without));
-            masked.extend(hidden.map(|(g, _)| (g, key.clone())));
-        }
-        for (kind, before, after) in units {
-            let reached = |t: &Option<Rc<Table>>| {
-                t.as_ref()
-                    .is_some_and(|t| value(t, &key, &kind, &compared) == after)
-            };
-            let which = |test: &dyn Fn(&Trial) -> bool| -> Vec<usize> {
-                (0..trials.len()).filter(|g| test(&trials[*g])).collect()
-            };
-            let enough = which(&|t| reached(&t.alone));
-            let needed = which(&|t| !reached(&t.without));
-            changes.push(Change {
+        for (kind, old, new) in units(&old_view, &new_view, &key) {
+            changed.insert(key.clone());
+            changes.push(Unit {
                 key: key.clone(),
                 kind,
-                old: before,
-                new: after,
-                cause: cause(enough, needed),
+                old,
+                new,
+                enough: Vec::new(),
+                needed: Vec::new(),
             });
         }
     }
-    masked.sort_by_key(|(g, _)| *g);
 
-    let same =
-        |t: &Option<Rc<Table>>, end: &Table| t.as_ref().is_some_and(|t| unstable.same(t, end));
-    let no_effect = (0..trials.len())
-        .filter(|g| same(&trials[*g].alone, &old) && same(&trials[*g].without, &new))
-        .collect();
-    let mut unstable_keys: Vec<Key> = unstable.keys.iter().cloned().collect();
-    unstable_keys.sort_by(compare_keys);
+    let mut no_effect = Vec::new();
+    let mut masked = Vec::new();
+    for (g, group) in groups.iter().enumerate() {
+        let alone = runner.table(bits(group)).ok();
+        let without = runner.table(all & !bits(group)).ok();
+        let same =
+            |t: &Option<Table>, end: &Table| t.as_ref().is_some_and(|t| unstable.same(t, end));
+        if same(&alone, &old) && same(&without, &new) {
+            no_effect.push(g);
+        }
+        let tables: Vec<&Table> = alone.iter().chain(&without).collect();
+        let views: Vec<View> = tables.iter().map(|t| t.view(&compared)).collect();
+        let hidden = keys(tables.iter().copied().chain([&new]))
+            .into_iter()
+            .filter(|key| !changed.contains(*key) && !unstable.keys.contains(*key))
+            .filter(|key| views.iter().any(|view| !view.same(&new_view, key)));
+        masked.extend(sorted(hidden).into_iter().map(|key| (g, key)));
+        let alone = alone.as_ref().map(|t| t.view(&compared));
+        let without = without.as_ref().map(|t| t.view(&compared));
+        for unit in &mut changes {
+            if alone.as_ref().is_some_and(|view| reached(view, unit)) {
+                unit.enough.push(g);
+            }
+            if !without.as_ref().is_some_and(|view| reached(view, unit)) {
+                unit.needed.push(g);
+            }
+        }
+    }
+
+    let explained = changes.into_iter().map(|unit| Change {
+        key: unit.key,
+        kind: unit.kind,
+        old: unit.old,
+        new: unit.new,
+        cause: cause(unit.enough, unit.needed),
+    });
     Ok(Analysis {
-        only_old: missing(&new_columns, &old_columns),
-        only_new: missing(&old_columns, &new_columns),
+        changes: explained.collect(),
+        only_old: missing(&old_columns, &new_columns),
+        only_new: missing(&new_columns, &old_columns),
         shared_columns: compared,
         groups,
-        changes,
         no_effect,
         masked,
-        unstable_columns: unstable.columns.into_iter().collect(),
-        unstable_keys,
+        unstable_columns: unstable.columns.iter().cloned().collect(),
+        unstable_keys: sorted(&unstable.keys),
         runs: runner.runs,
         key_columns: runner.key,
     })

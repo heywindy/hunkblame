@@ -1,23 +1,69 @@
 //! Prints the analysis as text or as JSON.
 
 use crate::analyze::{Analysis, Cause, Change, Kind, Value};
-use crate::hunks::{Hunk, Script};
+use crate::hunks::{Hunk, Patch};
 use crate::table::Key;
 use serde_json::{json, Map, Value as Json};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-/// Most keys printed under one cause in the text report.
-const MAX_KEYS: usize = 5;
+/// Most keys printed under one cause.
+pub const MAX_KEYS: usize = 5;
+/// Most lines of an edit printed per side.
+const MAX_LINES: usize = 20;
+/// Most characters printed of a cell.
+const MAX_CELL: usize = 60;
 
-/// Decodes script lines for display.
-fn decode(lines: &[Vec<u8>]) -> Vec<String> {
-    let text = lines.iter().map(|l| String::from_utf8_lossy(l));
-    text.map(|l| l.trim_end_matches('\r').to_owned()).collect()
+/// Makes control characters visible, except tabs.
+fn visible(text: &str) -> String {
+    let show = |c: char| match c {
+        '\t' => c.to_string(),
+        _ if c.is_control() => c.escape_default().to_string(),
+        _ => c.to_string(),
+    };
+    text.chars().map(show).collect()
+}
+
+/// The lines of an edit with `-` or `+` in front. A carriage return is only
+/// shown when it is part of the difference.
+pub fn diff_lines(hunk: &Hunk) -> Vec<String> {
+    let mut all = hunk.old_lines.iter().chain(&hunk.new_lines);
+    let windows = all.all(|line| line.ends_with(b"\r"));
+    let mut shown = Vec::new();
+    for (sign, lines) in [('-', &hunk.old_lines), ('+', &hunk.new_lines)] {
+        for line in lines.iter().take(MAX_LINES) {
+            let line = String::from_utf8_lossy(line);
+            let line = if windows {
+                &line[..line.len() - 1]
+            } else {
+                &line
+            };
+            shown.push(format!("{sign} {}", visible(line)));
+        }
+        if lines.len() > MAX_LINES {
+            let more = plural(lines.len() - MAX_LINES, "more line");
+            shown.push(format!("{sign} ... {more}"));
+        }
+    }
+    shown
+}
+
+/// Where an edit is: `q.sql:3`, or `line 3` when the file has no name.
+pub fn location(hunk: &Hunk) -> String {
+    let (word, line) = match hunk.new_lines.is_empty() {
+        true => ("old line", hunk.old_start),
+        false => ("line", hunk.new_start),
+    };
+    match (hunk.note, hunk.path.as_str()) {
+        (Some(note), path) => format!("{path} ({note})"),
+        (None, "") => format!("{word} {line}"),
+        (None, path) if word == "line" => format!("{path}:{line}"),
+        (None, path) => format!("{path} ({word} {line})"),
+    }
 }
 
 /// The numbers, from 1, of the edits in some groups.
-fn numbers(a: &Analysis, groups: &[usize]) -> Vec<usize> {
+pub fn numbers(a: &Analysis, groups: &[usize]) -> Vec<usize> {
     let mut all: Vec<usize> = groups
         .iter()
         .flat_map(|g| a.groups[*g].iter().map(|i| i + 1))
@@ -28,7 +74,7 @@ fn numbers(a: &Analysis, groups: &[usize]) -> Vec<usize> {
 }
 
 /// The groups a cause mentions.
-fn mentioned(cause: &Cause) -> Vec<usize> {
+pub fn mentioned(cause: &Cause) -> Vec<usize> {
     match cause {
         Cause::One(g) => vec![*g],
         Cause::Any(groups) | Cause::Together(groups) => groups.clone(),
@@ -36,7 +82,34 @@ fn mentioned(cause: &Cause) -> Vec<usize> {
     }
 }
 
-/// The name of a change kind in both reports.
+/// The changes under each cause, single causes first.
+pub fn by_cause(a: &Analysis) -> Vec<(&Cause, Vec<&Change>)> {
+    let mut causes: BTreeMap<&Cause, Vec<&Change>> = BTreeMap::new();
+    for change in &a.changes {
+        causes.entry(&change.cause).or_default().push(change);
+    }
+    causes.into_iter().collect()
+}
+
+/// The first `MAX_KEYS` keys of some changes with their changes, and how many
+/// keys there are in all.
+pub fn first_keys<'a>(changes: &[&'a Change]) -> (Vec<&'a Change>, usize) {
+    let mut keys = 0;
+    let mut last = None;
+    let mut shown = Vec::new();
+    for change in changes {
+        if last != Some(&change.key) {
+            keys += 1;
+            last = Some(&change.key);
+        }
+        if keys <= MAX_KEYS {
+            shown.push(*change);
+        }
+    }
+    (shown, keys)
+}
+
+/// The name of a change kind in JSON.
 fn kind_name(kind: &Kind) -> &'static str {
     match kind {
         Kind::Added => "added",
@@ -71,7 +144,7 @@ fn json_value(a: &Analysis, value: &Value) -> Json {
 /// One change as JSON. A mixed cause also lists `enough` and `needed`.
 fn json_change(a: &Analysis, change: &Change) -> Json {
     let column = match &change.kind {
-        Kind::Cell(column) => Some(column),
+        Kind::Cell(column) => Some(&a.shared_columns[*column]),
         _ => None,
     };
     let cause = match &change.cause {
@@ -87,7 +160,8 @@ fn json_change(a: &Analysis, change: &Change) -> Json {
     object.insert("old".into(), json_value(a, &change.old));
     object.insert("new".into(), json_value(a, &change.new));
     object.insert("cause".into(), json!(cause));
-    object.insert("hunks".into(), json!(numbers(a, &mentioned(&change.cause))));
+    let hunks = numbers(a, &mentioned(&change.cause));
+    object.insert("hunks".into(), json!(hunks));
     if let Cause::Mixed { enough, needed } = &change.cause {
         object.insert("enough".into(), json!(numbers(a, enough)));
         object.insert("needed".into(), json!(numbers(a, needed)));
@@ -96,20 +170,28 @@ fn json_change(a: &Analysis, change: &Change) -> Json {
 }
 
 /// The whole analysis as JSON.
-pub fn json(script: &Script, a: &Analysis) -> String {
+pub fn json(patch: &Patch, a: &Analysis) -> String {
+    let text = |lines: &[Vec<u8>]| -> Vec<String> {
+        let lines = lines
+            .iter()
+            .map(|l| String::from_utf8_lossy(l).into_owned());
+        lines.collect()
+    };
     let hunk = |(i, h): (usize, &Hunk)| {
         json!({
             "id": i + 1,
+            "path": h.path,
+            "note": h.note,
             "old_start": h.old_start,
-            "old_lines": decode(&h.old_lines),
+            "old_lines": text(&h.old_lines),
             "new_start": h.new_start,
-            "new_lines": decode(&h.new_lines),
+            "new_lines": text(&h.new_lines),
         })
     };
     let groups = 0..a.groups.len();
     let masked = a.masked.iter();
     let report = json!({
-        "hunks": script.hunks.iter().enumerate().map(hunk).collect::<Vec<_>>(),
+        "hunks": patch.hunks.iter().enumerate().map(hunk).collect::<Vec<_>>(),
         "groups": groups.map(|g| numbers(a, &[g])).collect::<Vec<_>>(),
         "changes": a.changes.iter().map(|c| json_change(a, c)).collect::<Vec<_>>(),
         "no_effect": numbers(a, &a.no_effect),
@@ -126,36 +208,42 @@ pub fn json(script: &Script, a: &Analysis) -> String {
 }
 
 /// `1 row`, `2 rows`.
-fn plural(n: usize, word: &str) -> String {
+pub fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
-/// A group as `#2`, or `#1+#3` when its edits only run together.
-fn group_name(a: &Analysis, group: usize) -> String {
-    let names = a.groups[group].iter().map(|i| format!("#{}", i + 1));
+/// The first line of a report.
+pub fn summary(patch: &Patch, a: &Analysis) -> String {
+    let changes = plural(a.changes.len(), "change");
+    let edits = plural(patch.hunks.len(), "edit");
+    format!("{changes}, {edits}, {}", plural(a.runs, "run"))
+}
+
+/// A group as `#2`, or `#1+#3` when its edits only run together. `mark` goes
+/// in front of each number.
+pub fn group_name(a: &Analysis, group: usize, mark: &str) -> String {
+    let names = a.groups[group].iter().map(|i| format!("{mark}{}", i + 1));
     names.collect::<Vec<_>>().join("+")
 }
 
-/// Several groups joined by a word.
-fn group_names(a: &Analysis, groups: &[usize], word: &str) -> String {
-    let names: Vec<String> = groups.iter().map(|g| group_name(a, *g)).collect();
-    if names.is_empty() {
-        "none".to_owned()
-    } else {
-        names.join(word)
-    }
-}
-
 /// The heading of a cause.
-fn heading(a: &Analysis, cause: &Cause) -> String {
+pub fn heading(a: &Analysis, cause: &Cause, mark: &str) -> String {
+    let names = |groups: &[usize], word: &str| {
+        let names: Vec<String> = groups.iter().map(|g| group_name(a, *g, mark)).collect();
+        if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(word)
+        }
+    };
     match cause {
-        Cause::One(g) => format!("because of {}", group_name(a, *g)),
-        Cause::Any(groups) => format!("any one is enough: {}", group_names(a, groups, " or ")),
-        Cause::Together(groups) => format!("needs all of: {}", group_names(a, groups, " and ")),
+        Cause::One(_) => format!("because of {}", names(&mentioned(cause), "")),
+        Cause::Any(groups) => format!("any one is enough: {}", names(groups, " or ")),
+        Cause::Together(groups) => format!("needs all of: {}", names(groups, " and ")),
         Cause::Mixed { enough, needed } => format!(
             "mixed: enough alone: {}; needed: {}",
-            group_names(a, enough, ", "),
-            group_names(a, needed, ", ")
+            names(enough, ", "),
+            names(needed, ", ")
         ),
     }
 }
@@ -163,14 +251,16 @@ fn heading(a: &Analysis, cause: &Cause) -> String {
 /// A key as `id=3` or `id=3, day=2`.
 fn key_text(a: &Analysis, key: &Key) -> String {
     let pairs = a.key_columns.iter().zip(key);
-    let pairs: Vec<String> = pairs.map(|(c, v)| format!("{c}={v}")).collect();
+    let pairs: Vec<String> = pairs
+        .map(|(c, v)| format!("{c}={}", cell_text(v, 0)))
+        .collect();
     pairs.join(", ")
 }
 
 /// Up to `MAX_KEYS` keys on one line, then how many are left.
-fn key_list<'a>(a: &Analysis, keys: impl ExactSizeIterator<Item = &'a Key>) -> String {
+fn key_list(a: &Analysis, keys: &[&Key]) -> String {
+    let shown: Vec<String> = keys.iter().take(MAX_KEYS).map(|k| key_text(a, k)).collect();
     let more = keys.len().saturating_sub(MAX_KEYS);
-    let shown: Vec<String> = keys.take(MAX_KEYS).map(|k| key_text(a, k)).collect();
     let rest = if more > 0 {
         format!("; and {more} more")
     } else {
@@ -179,109 +269,161 @@ fn key_list<'a>(a: &Analysis, keys: impl ExactSizeIterator<Item = &'a Key>) -> S
     shown.join("; ") + &rest
 }
 
-/// Writes the lines of an edit, before and after.
-fn write_hunk(out: &mut String, script: &Script, i: usize) {
-    let hunk = &script.hunks[i];
-    let name = format!("#{}", i + 1);
-    let old = decode(&hunk.old_lines).into_iter().map(|l| ('-', l));
-    let new = decode(&hunk.new_lines).into_iter().map(|l| ('+', l));
-    for (n, (sign, line)) in old.chain(new).enumerate() {
-        let label = if n == 0 { name.as_str() } else { "" };
-        let _ = writeln!(out, "  {label:<4}{sign} {line}");
+/// A cell from character `start` on, cut to `MAX_CELL` characters. It is quoted
+/// when it is empty or when its limits would be hard to see.
+fn cell_text(cell: &str, start: usize) -> String {
+    let part: String = cell.chars().skip(start).take(MAX_CELL).collect();
+    let shown = visible(&part);
+    let before = if start > 0 { "..." } else { "" };
+    let after = if cell.chars().nth(start + MAX_CELL).is_some() {
+        "..."
+    } else {
+        ""
+    };
+    if part.is_empty() || part.trim() != part || shown != part || part.contains(['"', ';', ',']) {
+        format!("{before}\"{}\"{after}", shown.replace('"', "\\\""))
+    } else {
+        format!("{before}{shown}{after}")
     }
 }
 
-/// Describes a change without its key.
-fn change_text(a: &Analysis, change: &Change) -> String {
-    let show = |value: &Value| match value {
-        Value::Count(n) => plural(*n, "row"),
-        Value::Cell(cell) => format!("{:?}", cell.as_deref().unwrap_or_default()),
-        Value::Rows(rows) => {
-            let row = |row: &Vec<Option<String>>| {
-                let cells: Vec<&str> = row.iter().map(|c| c.as_deref().unwrap_or("")).collect();
-                format!("({})", cells.join(", "))
-            };
-            let shown: Vec<String> = rows.iter().take(MAX_KEYS).map(row).collect();
-            let dots = if rows.len() > MAX_KEYS { " ..." } else { "" };
-            shown.join(" ") + dots
-        }
+/// An old and a new cell for display. Long cells are cut so that the place
+/// where they start to differ is visible.
+pub fn cell_pair(old: &str, new: &str) -> (String, String) {
+    let equal = old.chars().zip(new.chars()).take_while(|(a, b)| a == b);
+    let equal = equal.count();
+    let long = old.chars().count().max(new.chars().count()) > MAX_CELL;
+    let start = if long { equal.saturating_sub(20) } else { 0 };
+    (cell_text(old, start), cell_text(new, start))
+}
+
+/// The columns in which two lists of rows differ, or all of them when only the
+/// combination of values differs.
+fn differing_columns(old: &[Vec<String>], new: &[Vec<String>]) -> Vec<usize> {
+    let column = |rows: &[Vec<String>], i: usize| {
+        let mut cells: Vec<String> = rows.iter().map(|row| row[i].clone()).collect();
+        cells.sort_unstable();
+        cells
     };
-    let (old, new) = (show(&change.old), show(&change.new));
-    match &change.kind {
-        Kind::Cell(column) => format!("{column}: {old} -> {new}"),
-        Kind::Rows => format!("({}): {old} -> {new}", a.shared_columns.join(", ")),
-        kind => format!("{}: {old} -> {new}", kind_name(kind)),
+    let all: Vec<usize> = (0..old.first().map_or(0, Vec::len)).collect();
+    let differing = all.iter().filter(|i| column(old, **i) != column(new, **i));
+    let differing: Vec<usize> = differing.copied().collect();
+    if differing.is_empty() {
+        all
+    } else {
+        differing
     }
+}
+
+/// What a change is about, and its old and new value, for display.
+pub fn change_parts(a: &Analysis, change: &Change) -> (String, String, String) {
+    match (&change.kind, &change.old, &change.new) {
+        (Kind::Cell(column), Value::Cell(old), Value::Cell(new)) => {
+            let (old, new) = cell_pair(old, new);
+            (a.shared_columns[*column].clone(), old, new)
+        }
+        (_, Value::Rows(old), Value::Rows(new)) => {
+            let columns = differing_columns(old, new);
+            let row = |row: &Vec<String>| {
+                let cells = columns.iter().map(|i| cell_text(&row[*i], 0));
+                format!("({})", cells.collect::<Vec<_>>().join(", "))
+            };
+            let list = |rows: &[Vec<String>]| {
+                let shown: Vec<String> = rows.iter().take(MAX_KEYS).map(row).collect();
+                let dots = if rows.len() > MAX_KEYS { " ..." } else { "" };
+                shown.join(" ") + dots
+            };
+            let names = columns.iter().map(|i| a.shared_columns[*i].as_str());
+            let names = names.collect::<Vec<_>>().join(", ");
+            (names, list(old), list(new))
+        }
+        (_, old, new) => {
+            let rows = |value: &Value| match value {
+                Value::Count(n) => plural(*n, "row"),
+                _ => String::new(),
+            };
+            (kind_name(&change.kind).to_owned(), rows(old), rows(new))
+        }
+    }
+}
+
+/// Writes where an edit is and its lines, before and after.
+fn write_hunk(out: &mut String, patch: &Patch, number: usize) {
+    let hunk = &patch.hunks[number - 1];
+    let _ = writeln!(out, "  #{number} {}", location(hunk));
+    for line in diff_lines(hunk) {
+        let _ = writeln!(out, "    {line}");
+    }
+}
+
+/// The remarks at the end of a report: what was not compared, and why.
+pub fn notes(a: &Analysis) -> Vec<(&'static str, String)> {
+    let keys: Vec<&Key> = a.unstable_keys.iter().collect();
+    let notes = vec![
+        ("columns only in the old output", a.only_old.join(", ")),
+        ("columns only in the new output", a.only_new.join(", ")),
+        (
+            "ignored columns, they differ between two runs of the same version",
+            a.unstable_columns.join(", "),
+        ),
+        (
+            "ignored keys, they differ between two runs of the same version",
+            key_list(a, &keys),
+        ),
+    ];
+    notes.into_iter().filter(|n| !n.1.is_empty()).collect()
+}
+
+/// The keys that each group acts on although they end up unchanged.
+pub fn masked_keys(a: &Analysis) -> Vec<(usize, String)> {
+    let of = |g: usize| -> Vec<&Key> {
+        let entries = a.masked.iter().filter(|m| m.0 == g);
+        entries.map(|m| &m.1).collect()
+    };
+    let groups = (0..a.groups.len()).map(|g| (g, of(g)));
+    let groups = groups.filter(|(_, keys)| !keys.is_empty());
+    groups.map(|(g, keys)| (g, key_list(a, &keys))).collect()
 }
 
 /// The whole analysis as text, grouped by cause.
-pub fn text(script: &Script, a: &Analysis) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "{}, {}, {}",
-        plural(a.changes.len(), "change"),
-        plural(script.hunks.len(), "edit"),
-        plural(a.runs, "run")
-    );
-    let mut by_cause: BTreeMap<&Cause, Vec<&Change>> = BTreeMap::new();
-    for change in &a.changes {
-        by_cause.entry(&change.cause).or_default().push(change);
-    }
-    for (cause, changes) in by_cause {
-        let mut keys: Vec<&Key> = changes.iter().map(|c| &c.key).collect();
-        keys.dedup();
-        let _ = writeln!(
-            out,
-            "\n{} ({})",
-            heading(a, cause),
-            plural(keys.len(), "key")
-        );
-        for i in numbers(a, &mentioned(cause)) {
-            write_hunk(&mut out, script, i - 1);
+pub fn text(patch: &Patch, a: &Analysis) -> String {
+    let mut out = summary(patch, a) + "\n";
+    for (cause, changes) in by_cause(a) {
+        let (shown, keys) = first_keys(&changes);
+        let title = heading(a, cause, "#");
+        let _ = writeln!(out, "\n{title} ({})", plural(keys, "key"));
+        for number in numbers(a, &mentioned(cause)) {
+            write_hunk(&mut out, patch, number);
         }
-        let last = keys[keys.len().min(MAX_KEYS) - 1];
-        let shown = changes.iter().rposition(|c| c.key == *last).unwrap_or(0);
-        for change in &changes[..=shown] {
+        for change in shown {
+            let (what, old, new) = change_parts(a, change);
             let key = key_text(a, &change.key);
-            let _ = writeln!(out, "    {key}  {}", change_text(a, change));
+            let _ = match change.kind {
+                Kind::Added => writeln!(out, "  {key}  added ({new})"),
+                Kind::Removed => writeln!(out, "  {key}  removed ({old})"),
+                Kind::Count => writeln!(out, "  {key}  {old} -> {new}"),
+                _ => writeln!(out, "  {key}  {what}: {old} -> {new}"),
+            };
         }
-        if keys.len() > MAX_KEYS {
-            let _ = writeln!(out, "    and {} more", keys.len() - MAX_KEYS);
+        if keys > MAX_KEYS {
+            let _ = writeln!(out, "  and {}", plural(keys - MAX_KEYS, "more key"));
         }
     }
     if !a.no_effect.is_empty() {
         let _ = writeln!(out, "\nno effect on this data");
-        for i in numbers(a, &a.no_effect) {
-            write_hunk(&mut out, script, i - 1);
+        for number in numbers(a, &a.no_effect) {
+            write_hunk(&mut out, patch, number);
         }
     }
-    if !a.masked.is_empty() {
-        let _ = writeln!(
-            out,
-            "\nmasked: these keys end up unchanged, but not without help"
-        );
-        for g in 0..a.groups.len() {
-            let keys: Vec<&Key> = a.masked.iter().filter(|m| m.0 == g).map(|m| &m.1).collect();
-            if !keys.is_empty() {
-                let name = group_name(a, g);
-                let _ = writeln!(out, "  {name}  {}", key_list(a, keys.into_iter()));
-            }
+    let masked = masked_keys(a);
+    if !masked.is_empty() {
+        let title = "masked: these keys end up unchanged only because edits cancel out";
+        let _ = writeln!(out, "\n{title}");
+        for (g, keys) in masked {
+            let _ = writeln!(out, "  {}  {keys}", group_name(a, g, "#"));
         }
     }
-    let notes = [
-        ("columns only in the old output", a.only_old.join(", ")),
-        ("columns only in the new output", a.only_new.join(", ")),
-        (
-            "ignored, differs between two identical runs: columns",
-            a.unstable_columns.join(", "),
-        ),
-        (
-            "ignored, differs between two identical runs: keys",
-            key_list(a, a.unstable_keys.iter()),
-        ),
-    ];
-    for (label, list) in notes.iter().filter(|n| !n.1.is_empty()) {
+    for (label, list) in notes(a) {
         let _ = writeln!(out, "\n{label}: {list}");
     }
     out

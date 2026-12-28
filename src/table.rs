@@ -1,104 +1,136 @@
-//! The CSV output of one run, indexed by key.
+//! The CSV a run printed, indexed by key.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 /// The values of the key columns of a row.
 pub type Key = Vec<String>;
-
-/// The cells of a row for some columns; `None` where the column is missing.
-pub type Cells<'a> = Vec<Option<&'a str>>;
-
-/// Why an output could not be read as a table.
-#[derive(Debug)]
-pub enum Invalid {
-    /// Two columns share a name.
-    DuplicateColumn(String),
-    /// Any other defect.
-    Malformed(String),
-}
-
-impl std::fmt::Display for Invalid {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            Invalid::DuplicateColumn(name) => {
-                write!(f, "column {name:?} appears twice in the output")
-            }
-            Invalid::Malformed(why) => write!(f, "the output is not usable CSV: {why}"),
-        }
-    }
-}
 
 /// Rows grouped by key. `columns` is `None` when the run printed nothing,
 /// which means zero rows and no way to know the columns.
 #[derive(Default)]
 pub struct Table {
     pub columns: Option<Vec<String>>,
-    pub rows: HashMap<Key, Vec<Vec<String>>>,
+    /// Every cell, one after the other, row by row.
+    text: String,
+    /// Where each cell ends in `text`.
+    ends: Vec<usize>,
+    /// Row numbers by key.
+    rows: HashMap<Key, Vec<usize>>,
 }
 
 impl Table {
-    /// Parses CSV with a header line.
-    pub fn parse(csv: &[u8], key: &[String]) -> Result<Table, Invalid> {
-        let malformed = |e: csv::Error| Invalid::Malformed(e.to_string());
-        if csv.is_empty() {
+    /// Reads CSV with a header line. An empty file is a table without rows.
+    pub fn read(path: &Path, key: &[String]) -> Result<Table, String> {
+        let bad = |e: csv::Error| format!("the output is not usable CSV: {e}");
+        let mut reader = csv::Reader::from_path(path).map_err(bad)?;
+        if reader.get_ref().metadata().is_ok_and(|m| m.len() == 0) {
             return Ok(Table::default());
         }
-        let mut reader = csv::Reader::from_reader(csv);
         let columns: Vec<String> = reader
             .headers()
-            .map_err(malformed)?
+            .map_err(bad)?
             .iter()
             .map(str::to_owned)
             .collect();
         for (i, name) in columns.iter().enumerate() {
             if columns[..i].contains(name) {
-                return Err(Invalid::DuplicateColumn(name.clone()));
+                return Err(format!("column {name:?} appears twice in the output"));
             }
         }
         let mut key_at = Vec::new();
         for name in key {
-            match columns.iter().position(|c| c == name) {
-                Some(i) => key_at.push(i),
-                None => return Err(Invalid::Malformed(format!("no key column {name:?}"))),
-            }
+            let at = columns.iter().position(|c| c == name).ok_or_else(|| {
+                let found = columns.join(", ");
+                format!("the output has no key column {name:?}, only: {found}")
+            })?;
+            key_at.push(at);
         }
-        let mut rows: HashMap<Key, Vec<Vec<String>>> = HashMap::new();
-        for record in reader.records() {
-            let row: Vec<String> = record
-                .map_err(malformed)?
-                .iter()
-                .map(str::to_owned)
-                .collect();
-            let key = key_at.iter().map(|i| row[*i].clone()).collect();
-            rows.entry(key).or_default().push(row);
-        }
-        Ok(Table {
+        let mut table = Table {
             columns: Some(columns),
-            rows,
-        })
+            ..Table::default()
+        };
+        let mut record = csv::StringRecord::new();
+        let mut row = 0;
+        while reader.read_record(&mut record).map_err(bad)? {
+            for cell in &record {
+                table.text.push_str(cell);
+                table.ends.push(table.text.len());
+            }
+            let key = key_at.iter().map(|i| record[*i].to_owned()).collect();
+            table.rows.entry(key).or_default().push(row);
+            row += 1;
+        }
+        Ok(table)
+    }
+
+    /// Every key, in no particular order.
+    pub fn keys(&self) -> impl Iterator<Item = &Key> {
+        self.rows.keys()
+    }
+
+    /// The table cut down to some columns.
+    pub fn view(&self, columns: &[String]) -> View<'_> {
+        let names = self.columns.as_deref().unwrap_or_default();
+        let at = |c| names.iter().position(|n| n == c);
+        View {
+            table: self,
+            at: columns.iter().map(at).collect(),
+        }
+    }
+
+    /// One cell by row and column number.
+    fn cell(&self, row: usize, column: usize) -> &str {
+        let i = row * self.columns.as_ref().map_or(0, Vec::len) + column;
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.text[start..self.ends[i]]
+    }
+}
+
+/// A table cut down to some columns. A cell is `None` where the table lacks
+/// the column.
+pub struct View<'a> {
+    table: &'a Table,
+    at: Vec<Option<usize>>,
+}
+
+impl<'a> View<'a> {
+    /// The numbers of the rows with this key.
+    fn numbers(&self, key: &Key) -> &'a [usize] {
+        self.table.rows.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    /// The cells of one row.
+    fn row(&self, number: usize) -> Vec<Option<&'a str>> {
+        let table = self.table;
+        let cell = |at: &Option<usize>| at.map(|column| table.cell(number, column));
+        self.at.iter().map(cell).collect()
     }
 
     /// How many rows have this key.
     pub fn count(&self, key: &Key) -> usize {
-        self.rows.get(key).map_or(0, Vec::len)
+        self.numbers(key).len()
     }
 
-    /// The rows with this key, cut down to `columns` and sorted, so that two
-    /// results are equal when they hold the same rows in any order.
-    pub fn select(&self, key: &Key, columns: &[String]) -> Vec<Cells<'_>> {
-        let names = self.columns.as_deref().unwrap_or_default();
-        let at: Vec<Option<usize>> = columns
-            .iter()
-            .map(|c| names.iter().position(|n| n == c))
-            .collect();
-        let mut rows: Vec<Cells> = self
-            .rows
-            .get(key)
-            .into_iter()
-            .flatten()
-            .map(|row| at.iter().map(|i| i.map(|i| row[i].as_str())).collect())
-            .collect();
+    /// The rows with this key, sorted, so that two results are equal when they
+    /// hold the same rows in any order.
+    pub fn rows(&self, key: &Key) -> Vec<Vec<Option<&'a str>>> {
+        let numbers = self.numbers(key).iter();
+        let mut rows: Vec<Vec<Option<&str>>> = numbers.map(|n| self.row(*n)).collect();
         rows.sort_unstable();
         rows
+    }
+
+    /// The cell in one column when the key has exactly one row.
+    pub fn cell(&self, key: &Key, column: usize) -> Option<&'a str> {
+        match self.numbers(key) {
+            [row] => self.at[column].map(|at| self.table.cell(*row, at)),
+            _ => None,
+        }
+    }
+
+    /// Whether both hold the same rows at this key.
+    pub fn same(&self, other: &View, key: &Key) -> bool {
+        self.count(key) == other.count(key) && self.rows(key) == other.rows(key)
     }
 }
