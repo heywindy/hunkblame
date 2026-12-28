@@ -78,19 +78,24 @@ impl Place {
         states.lines().any(|state| !state.trim().starts_with('Z'))
     }
 
-    /// The ids of the helper processes that work for this `TMPDIR`.
-    fn helpers(&self) -> Vec<String> {
+    /// The ids of the processes whose command line has this word and `TMPDIR`.
+    fn processes(&self, word: &str) -> Vec<String> {
         let ps = Command::new("ps")
             .args(["-axww", "-o", "pid=,command="])
             .output();
         let ps = String::from_utf8_lossy(&ps.unwrap().stdout).into_owned();
         let tmp = self.tmp.to_str().unwrap();
-        let ours = |line: &&str| line.contains("hunkblame-helper") && line.contains(tmp);
+        let ours = |line: &&str| line.contains(word) && line.contains(tmp);
         let ids = ps
             .lines()
             .filter(ours)
             .filter_map(|l| l.split_whitespace().next());
         ids.map(str::to_owned).collect()
+    }
+
+    /// The ids of the helper processes that work here.
+    fn helpers(&self) -> Vec<String> {
+        self.processes("hunkblame-helper")
     }
 
     /// How many entries `TMPDIR` has.
@@ -162,6 +167,22 @@ fn sigterm() {
 #[test]
 fn sigkill() {
     ended_by("KILL", 9, false, HANG);
+}
+
+#[test]
+fn sigkill_in_the_first_moments() {
+    let place = Place::new();
+    for step in 0..40 {
+        let mut child = place
+            .hunkblame("sleep 300; cat {file}", &[])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_micros(300 * step));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    eventually("the processes are gone", || place.processes("").is_empty());
+    assert_eq!(place.entries(), 0);
 }
 
 #[test]

@@ -10,7 +10,6 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tempfile::TempDir;
 
 /// Most bytes of a command's error output that are kept.
 const MAX_ERRORS: u64 = 8192;
@@ -23,8 +22,7 @@ pub enum Place {
     Copy(Repo),
 }
 
-/// Runs versions of the script. `dir` comes before `guard`, so that at the end
-/// it is removed here and the helper has nothing left to do.
+/// Runs versions of the script.
 pub struct Runner<'a> {
     patch: &'a Patch,
     place: Place,
@@ -32,7 +30,6 @@ pub struct Runner<'a> {
     timeout: Duration,
     jobs: usize,
     pub key: Vec<String>,
-    dir: TempDir,
     guard: Guard,
     known: HashMap<u64, Result<PathBuf, String>>,
     pub runs: usize,
@@ -94,9 +91,7 @@ impl<'a> Runner<'a> {
         timeout: Duration,
         jobs: usize,
     ) -> Result<Runner<'a>, String> {
-        let dir = tempfile::Builder::new().prefix("hunkblame-").tempdir();
-        let dir = dir.map_err(|e| format!("cannot create a temporary directory: {e}"))?;
-        let guard = Guard::new(dir.path()).map_err(|e| format!("cannot start sh: {e}"))?;
+        let guard = Guard::new();
         Ok(Runner {
             patch,
             place,
@@ -104,8 +99,7 @@ impl<'a> Runner<'a> {
             timeout,
             jobs,
             key,
-            dir,
-            guard,
+            guard: guard.map_err(|e| format!("cannot create a temporary directory: {e}"))?,
             known: HashMap::new(),
             runs: 0,
         })
@@ -119,7 +113,7 @@ impl<'a> Runner<'a> {
     /// Runs one version. Returns where its CSV is, or why it does not run.
     fn execute(&self, set: u64, number: usize) -> Result<PathBuf, String> {
         let io = |e: std::io::Error| format!("cannot run the command: {e}");
-        let name = |suffix: &str| self.dir.path().join(format!("{number}{suffix}"));
+        let name = |suffix: &str| self.guard.dir.join(format!("{number}{suffix}"));
         let (work, output, errors) = (name(""), name(".csv"), name(".err"));
         std::fs::create_dir(&work).map_err(io)?;
         let put = self.place.put(self.patch, set, &work, &self.command);

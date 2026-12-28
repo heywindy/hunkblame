@@ -1,5 +1,5 @@
-//! Stops commands and removes the temporary directory when this process ends,
-//! even if it is killed.
+//! The temporary directory, and what stops commands and removes the directory
+//! when this process ends, even if it is killed.
 //!
 //! Every command has its own process group, so a signal that ends this process
 //! does not reach it. A small `sh` process, the helper, therefore keeps a list
@@ -15,7 +15,7 @@ use std::fs::File;
 use std::io::{Error, Result, Write};
 use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -73,9 +73,11 @@ done
 /// input, then closes that and becomes the command.
 const START: &str = r#"echo "run $$" >&0; exec sh -c "$1" </dev/null"#;
 
-/// The helper process. Dropping this waits until it has cleaned up.
+/// A temporary directory and its helper. Dropping this removes the directory
+/// and waits until the helper has stopped what still runs.
 pub struct Guard {
     helper: Child,
+    pub dir: PathBuf,
 }
 
 /// Waits for `child`. Returns `None` if it still runs after `timeout`.
@@ -95,9 +97,19 @@ fn wait(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>> {
 }
 
 impl Guard {
-    /// Starts the helper, in its own process group so that Ctrl-C misses it.
-    pub fn new(dir: &Path) -> Result<Guard> {
-        let helper = Command::new("sh")
+    /// Creates a directory with a new name.
+    pub fn new() -> Result<Guard> {
+        let mut names = tempfile::Builder::new();
+        names.prefix("hunkblame-").disable_cleanup(true);
+        Ok(names.make(Guard::start)?.into_parts().0)
+    }
+
+    /// Starts the helper and then creates `dir`, which is therefore never there
+    /// without the helper. The helper has its own process group, so that Ctrl-C
+    /// misses it. If `dir` exists already, it belongs to somebody else and the
+    /// helper must not remove it.
+    fn start(dir: &Path) -> Result<Guard> {
+        let mut helper = Command::new("sh")
             .args(["-c", HELPER, "hunkblame-helper"])
             .arg(dir)
             .stdin(Stdio::piped())
@@ -105,7 +117,13 @@ impl Guard {
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()?;
-        Ok(Guard { helper })
+        if let Err(e) = std::fs::create_dir(dir) {
+            helper.kill()?;
+            helper.wait()?;
+            return Err(Error::new(e.kind(), format!("{e} at path {dir:?}")));
+        }
+        let dir = dir.to_owned();
+        Ok(Guard { helper, dir })
     }
 
     /// The write end of the pipe.
@@ -160,6 +178,7 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
         let _ = self.helper.wait();
     }
 }
