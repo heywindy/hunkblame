@@ -530,3 +530,33 @@ fn a_group_that_could_be_split_says_so() {
         "{text}"
     );
 }
+
+/// Each pair of values would look alike in a terminal.
+#[test]
+fn values_that_look_alike_are_written_out() {
+    let pairs = [
+        ("a b", "a\u{a0}b", "a b -> \"a\\u{a0}b\""),
+        ("a\tb", "a b", "\"a\\tb\" -> a b"),
+        ("ab", "a\u{200b}b", "ab -> \"a\\u{200b}b\""),
+        ("x", "\u{feff}x", "x -> \"\\u{feff}x\""),
+        ("a\u{202e}b", "ab", "\"a\\u{202e}b\" -> ab"),
+        ("Đặng", "Đa\u{323}\u{306}ng", "Đặng -> Đa\\u{323}\\u{306}ng"),
+        ("が", "か\u{3099}", "が -> か\\u{3099}"),
+        ("e\u{301}a", "e\u{301}b", "e\u{301}a -> e\u{301}b"),
+        ("กา", "กัน", "กา -> กัน"),
+    ];
+    let rows = |side: fn(&(&'static str, &'static str, &'static str)) -> &'static str| -> String {
+        let rows = pairs.iter().enumerate();
+        rows.map(|(i, pair)| format!("{i},{}\n", side(pair)))
+            .collect()
+    };
+    let old = "id,v\n".to_owned() + &rows(|pair| pair.0);
+    let new = "id,v\n".to_owned() + &rows(|pair| pair.1);
+    let (text, _, _) = both(&old, &new, "cat {file}");
+    for (i, (.., shown)) in pairs.iter().enumerate() {
+        assert!(
+            text.contains(&format!("  id={i}  v: {shown}\n")),
+            "{shown}\n{text}"
+        );
+    }
+}

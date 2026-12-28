@@ -30,14 +30,47 @@ pub const UNEXPLAINED: &str =
 /// The heading over the errors of trial runs.
 pub const FAILED: &str = "trial runs that failed";
 
-/// Makes control characters visible, except tabs.
+/// Whether a character cannot be seen, or only as a space. These are the control
+/// characters, all spaces but the common one, and what Unicode calls "default
+/// ignorable".
+fn is_hidden(c: char) -> bool {
+    let ignorable = matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e0fff}');
+    ignorable || c.is_control() || c.is_whitespace() && c != ' '
+}
+
+/// Writes out the characters that cannot be seen, such as `\u{a0}` for a space
+/// that does not break, except tabs.
 pub fn visible(text: &str) -> String {
-    let show = |c: char| match c {
-        '\t' => c.to_string(),
-        _ if c.is_control() => c.escape_default().to_string(),
-        _ => c.to_string(),
+    let show = |c: char| match is_hidden(c) && c != '\t' {
+        true => c.escape_default().to_string(),
+        false => c.to_string(),
     };
     text.chars().map(show).collect()
+}
+
+/// Whether a character is a part of a letter that also exists in one piece.
+fn is_part(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{3099}' | '\u{309a}' | '\u{1100}'..='\u{11ff}')
+}
+
+/// Two texts that belong together. When only one of them has letters made of
+/// parts, these are written out, because the same letters in one piece would
+/// look just like them.
+fn apart(old: String, new: String) -> (String, String) {
+    if old.contains(is_part) == new.contains(is_part) {
+        return (old, new);
+    }
+    let show = |c: char| match is_part(c) {
+        true => c.escape_unicode().to_string(),
+        false => c.to_string(),
+    };
+    let write = |text: String| text.chars().map(show).collect();
+    (write(old), write(new))
 }
 
 /// The lines of an edit with `-` or `+` in front.
@@ -373,7 +406,7 @@ fn key_list(a: &Analysis, keys: &[&Key], show: fn(&str) -> String) -> String {
 /// when it is empty or when its limits would be hard to see.
 pub fn cell_text(cell: &str, start: usize) -> String {
     let part: String = cell.chars().skip(start).take(MAX_CELL).collect();
-    let shown = visible(&part);
+    let shown = visible(&part).replace('\t', "\\t");
     let before = if start > 0 { "..." } else { "" };
     let after = if cell.chars().nth(start + MAX_CELL).is_some() {
         "..."
@@ -463,8 +496,8 @@ pub fn change_parts(a: &Analysis, change: &Change) -> (String, String, String) {
     match (&change.kind, &change.old, &change.new) {
         (Kind::Cell(column), Value::Cell(old), Value::Cell(new)) => {
             let start = first_shown(&[old, new]);
-            let name = visible(&a.shared_columns[*column]);
-            (name, cell_text(old, start), cell_text(new, start))
+            let (old, new) = apart(cell_text(old, start), cell_text(new, start));
+            (visible(&a.shared_columns[*column]), old, new)
         }
         (_, Value::Rows(old), Value::Rows(new)) => {
             let (old, new) = differing_rows(old, new);
@@ -486,7 +519,8 @@ pub fn change_parts(a: &Analysis, change: &Change) -> (String, String, String) {
             };
             let names = columns.iter().map(|i| visible(&a.shared_columns[*i]));
             let names = names.collect::<Vec<_>>().join(", ");
-            (names, list(&old), list(&new))
+            let (old, new) = apart(list(&old), list(&new));
+            (names, old, new)
         }
         (_, old, new) => {
             let rows = |value: &Value| match value {

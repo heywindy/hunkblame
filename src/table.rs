@@ -102,8 +102,7 @@ impl Table {
         let mut key_at = Vec::new();
         for name in key {
             let at = columns.iter().position(|c| c == name).ok_or_else(|| {
-                let found = columns.join(", ");
-                format!("the output has no key column {name:?}, only: {found}")
+                format!("the output has no key column {name:?}, only {columns:?}")
             })?;
             key_at.push(at);
         }
