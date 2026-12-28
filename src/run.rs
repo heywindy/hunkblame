@@ -1,15 +1,15 @@
 //! Runs the script with a chosen set of edits and keeps the output on disk.
 
+use crate::guard::Guard;
 use crate::hunks::Patch;
 use crate::repo::Repo;
 use crate::table::Table;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tempfile::TempDir;
 
 /// Most bytes of a command's error output that are kept.
@@ -23,14 +23,17 @@ pub enum Place {
     Copy(Repo),
 }
 
-/// Runs versions of the script.
+/// Runs versions of the script. `dir` comes before `guard`, so that at the end
+/// it is removed here and the helper has nothing left to do.
 pub struct Runner<'a> {
     patch: &'a Patch,
     place: Place,
     command: String,
     timeout: Duration,
+    jobs: usize,
     pub key: Vec<String>,
     dir: TempDir,
+    guard: Guard,
     known: HashMap<u64, Result<PathBuf, String>>,
     pub runs: usize,
 }
@@ -42,27 +45,6 @@ fn quote(path: &str) -> String {
         path.to_owned()
     } else {
         format!("'{}'", path.replace('\'', r"'\''"))
-    }
-}
-
-/// Waits for `child`; past the deadline kills its process group and returns `None`.
-fn wait(child: &mut Child, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
-    let start = Instant::now();
-    let mut pause = Duration::from_millis(1);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
-        }
-        if start.elapsed() >= timeout {
-            Command::new("sh")
-                .args(["-c", &format!("kill -9 -{}", child.id())])
-                .stderr(Stdio::null())
-                .status()?;
-            child.wait()?;
-            return Ok(None);
-        }
-        std::thread::sleep(pause);
-        pause = (pause * 2).min(Duration::from_millis(50));
     }
 }
 
@@ -103,22 +85,27 @@ impl Place {
 }
 
 impl<'a> Runner<'a> {
-    /// `command` is given to `sh -c`.
+    /// `command` is given to `sh -c`. At most `jobs` of them run at a time.
     pub fn new(
         patch: &'a Patch,
         place: Place,
         command: String,
         key: Vec<String>,
         timeout: Duration,
+        jobs: usize,
     ) -> Result<Runner<'a>, String> {
         let dir = tempfile::Builder::new().prefix("hunkblame-").tempdir();
+        let dir = dir.map_err(|e| format!("cannot create a temporary directory: {e}"))?;
+        let guard = Guard::new(dir.path()).map_err(|e| format!("cannot start sh: {e}"))?;
         Ok(Runner {
             patch,
             place,
             command,
             timeout,
+            jobs,
             key,
-            dir: dir.map_err(|e| format!("cannot create a temporary directory: {e}"))?,
+            dir,
+            guard,
             known: HashMap::new(),
             runs: 0,
         })
@@ -137,17 +124,10 @@ impl<'a> Runner<'a> {
         std::fs::create_dir(&work).map_err(io)?;
         let put = self.place.put(self.patch, set, &work, &self.command);
         let (command, dir) = put.map_err(io)?;
-        let mut child = Command::new("sh")
-            .args(["-c", &command])
-            .current_dir(dir.as_deref().unwrap_or(Path::new(".")))
-            .stdin(Stdio::null())
-            .stdout(File::create(&output).map_err(io)?)
-            .stderr(File::create(&errors).map_err(io)?)
-            .process_group(0)
-            .spawn()
-            .map_err(io)?;
-        let status = wait(&mut child, self.timeout).map_err(io)?;
-        let problem = match status {
+        let dir = dir.as_deref().unwrap_or(Path::new("."));
+        let [out, err] = [&output, &errors].map(|path| File::create(path).map_err(io));
+        let status = self.guard.run(&command, dir, [out?, err?], self.timeout);
+        let problem = match status.map_err(io)? {
             None => Some(format!("no result after {} s", self.timeout.as_secs())),
             Some(status) if !status.success() => Some(status.to_string()),
             Some(_) => Table::read(&output, &self.key).err(),
@@ -165,14 +145,28 @@ impl<'a> Runner<'a> {
         result
     }
 
-    /// Runs each version once, in a new process, and returns the results in order.
+    /// Runs each version once, in a new process, and returns the results in
+    /// order. All of them have ended when this returns.
     fn execute_all(&mut self, sets: &[u64]) -> Vec<Result<PathBuf, String>> {
         let first = self.runs;
         self.runs += sets.len();
-        let numbered = sets.iter().enumerate();
-        numbered
-            .map(|(i, set)| self.execute(*set, first + i))
-            .collect()
+        let (runner, next) = (&*self, AtomicUsize::new(0));
+        let work = || {
+            let turns = std::iter::repeat_with(|| next.fetch_add(1, Ordering::Relaxed));
+            let mine = turns.take_while(|i| *i < sets.len());
+            mine.map(|i| (i, runner.execute(sets[i], first + i)))
+                .collect::<Vec<_>>()
+        };
+        let mut results = std::thread::scope(|scope| {
+            let count = runner.jobs.min(sets.len());
+            let threads: Vec<_> = (0..count).map(|_| scope.spawn(work)).collect();
+            let done = threads
+                .into_iter()
+                .map(|t| t.join().expect("a run panicked"));
+            done.flatten().collect::<Vec<_>>()
+        });
+        results.sort_unstable_by_key(|(i, _)| *i);
+        results.into_iter().map(|(_, result)| result).collect()
     }
 
     /// Runs the versions that have not run yet.

@@ -5,6 +5,7 @@
 //! key tells which edits are enough, and which are needed, for every change.
 
 mod analyze;
+mod guard;
 mod hunks;
 mod markdown;
 mod repo;
@@ -68,6 +69,9 @@ struct Args {
     /// of them do not run without others
     #[arg(long, default_value_t = 300)]
     max_runs: usize,
+    /// Runs at the same time; keep 1 if the command writes to anything shared
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
+    jobs: u16,
 }
 
 /// Whether a path is a pipe made by the shell, as in `<(git show main:q.sql)`.
@@ -139,7 +143,8 @@ fn hunkblame(args: Args) -> Result<bool, String> {
     };
     let timeout = Duration::from_secs(args.timeout);
     let key = args.key.iter().map(|name| name.trim().to_owned()).collect();
-    let runner = run::Runner::new(&patch, place, args.run, key, timeout)?;
+    let jobs = usize::from(args.jobs);
+    let runner = run::Runner::new(&patch, place, args.run, key, timeout, jobs)?;
     let analysis = analyze::analyze(runner, args.max_runs)?;
     let mut out = BufWriter::new(std::io::stdout().lock());
     let written = match args.format {
