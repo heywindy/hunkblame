@@ -104,6 +104,48 @@ fn columns_named_after_the_time_are_not_blamed_on_an_edit() {
     assert_eq!(code, Some(0));
 }
 
+#[test]
+fn comments_have_no_effect_when_a_column_has_another_name_each_time() {
+    let old = spaced(&[
+        "n=$(cat n 2>/dev/null || echo 1)",
+        "echo $((n + 1)) > n",
+        "true",
+        "echo id,v,c$n; echo 1,x,0",
+        "true",
+    ]);
+    let new = old.replace("true", "true # hello");
+    let (text, json, code) = both(&old, &new, "sh {file}");
+    assert_eq!(json["no_effect"], json!([1, 2]));
+    assert_eq!(json["overridden"], json!([]));
+    let second = text.lines().nth(1).unwrap();
+    assert!(
+        second.ends_with("; and every column that neither version prints"),
+        "{text}"
+    );
+    assert_eq!(code, Some(0));
+}
+
+/// Paths with the same start, and long texts under one key.
+#[test]
+fn long_keys_and_rows_stay_apart() {
+    let dir = "d".repeat(80);
+    let text = "t".repeat(80);
+    let old =
+        format!("echo id,v; echo {dir}/a,1; echo {dir}/b,1; echo 1,{text}x; echo 1,{text}y\n");
+    let new =
+        format!("echo id,v; echo {dir}/a,2; echo {dir}/b,2; echo 1,{text}y; echo 1,{text}z\n");
+    let (text, _, _) = both(&old, &new, "sh {file}");
+    let (start, end) = ("d".repeat(28), "d".repeat(26));
+    let shared = "t".repeat(20);
+    for line in [
+        format!("  id={start}...{end}/a  v: 1 -> 2\n"),
+        format!("  id={start}...{end}/b  v: 1 -> 2\n"),
+        format!("  id=1  v: (...{shared}x) -> (...{shared}z)\n"),
+    ] {
+        assert!(text.contains(&line), "{line}\n{text}");
+    }
+}
+
 /// The third edit needs the second one, which needs nothing; the first and the
 /// fourth have nothing to do with them.
 #[test]

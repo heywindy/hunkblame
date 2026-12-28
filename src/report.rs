@@ -350,7 +350,7 @@ pub fn heading(a: &Analysis, cause: &Cause, mark: &str) -> String {
 fn key_text(a: &Analysis, key: &Key) -> String {
     let pairs = a.key_columns.iter().zip(key);
     let pairs: Vec<String> = pairs
-        .map(|(c, v)| format!("{}={}", visible(c), cell_text(v, 0)))
+        .map(|(c, v)| format!("{}={}", visible(c), key_cell(v)))
         .collect();
     pairs.join(", ")
 }
@@ -387,14 +387,31 @@ pub fn cell_text(cell: &str, start: usize) -> String {
     }
 }
 
-/// An old and a new cell for display. Long cells are cut so that the place
-/// where they start to differ is visible.
-pub fn cell_pair(old: &str, new: &str) -> (String, String) {
-    let equal = old.chars().zip(new.chars()).take_while(|(a, b)| a == b);
-    let equal = equal.count();
-    let long = old.chars().count().max(new.chars().count()) > MAX_CELL;
-    let start = if long { equal.saturating_sub(20) } else { 0 };
-    (cell_text(old, start), cell_text(new, start))
+/// A cell of a key for display. Of a long one the start and the end are shown,
+/// because keys such as paths often differ only at the end.
+pub fn key_cell(cell: &str) -> String {
+    let length = cell.chars().count();
+    if length <= MAX_CELL {
+        return cell_text(cell, 0);
+    }
+    let half = (MAX_CELL - 3) / 2;
+    let start: String = cell.chars().take(half).collect();
+    let end: String = cell.chars().skip(length - half).collect();
+    cell_text(&format!("{start}...{end}"), 0)
+}
+
+/// The character to print some cells from. Long cells are cut, and the place
+/// where they start to differ has to be visible.
+fn first_shown(cells: &[&String]) -> usize {
+    if cells.iter().all(|cell| cell.chars().count() <= MAX_CELL) {
+        return 0;
+    }
+    let equal = |cell: &&String| {
+        let pairs = cells[0].chars().zip(cell.chars());
+        pairs.take_while(|(a, b)| a == b).count()
+    };
+    let equal = cells.iter().map(equal).min();
+    equal.map_or(0, |equal| equal.saturating_sub(20))
 }
 
 /// The rows of each list that the other lacks. Both lists are sorted.
@@ -445,14 +462,21 @@ fn differing_columns(old: &[&Vec<String>], new: &[&Vec<String>]) -> Vec<usize> {
 pub fn change_parts(a: &Analysis, change: &Change) -> (String, String, String) {
     match (&change.kind, &change.old, &change.new) {
         (Kind::Cell(column), Value::Cell(old), Value::Cell(new)) => {
-            let (old, new) = cell_pair(old, new);
-            (visible(&a.shared_columns[*column]), old, new)
+            let start = first_shown(&[old, new]);
+            let name = visible(&a.shared_columns[*column]);
+            (name, cell_text(old, start), cell_text(new, start))
         }
         (_, Value::Rows(old), Value::Rows(new)) => {
             let (old, new) = differing_rows(old, new);
             let columns = differing_columns(&old, &new);
+            let start = |i: &usize| {
+                let rows = old.iter().chain(&new);
+                first_shown(&rows.map(|row| &row[*i]).collect::<Vec<_>>())
+            };
+            let starts: Vec<usize> = columns.iter().map(start).collect();
             let row = |row: &&Vec<String>| {
-                let cells = columns.iter().map(|i| cell_text(&row[*i], 0));
+                let cells = columns.iter().zip(&starts);
+                let cells = cells.map(|(i, start)| cell_text(&row[*i], *start));
                 format!("({})", cells.collect::<Vec<_>>().join(", "))
             };
             let list = |rows: &[&Vec<String>]| {
@@ -509,7 +533,11 @@ pub fn notes(a: &Analysis, show: fn(&str) -> String) -> Vec<(&'static str, Strin
     let mut notes = Vec::new();
     if !columns.is_empty() {
         let title = "ignored columns, they differ between two runs of the same version";
-        notes.push((title, columns.join(", ")));
+        let others = match a.passing_columns {
+            true => "; and every column that neither version prints",
+            false => "",
+        };
+        notes.push((title, columns.join(", ") + others));
     }
     if !keys.is_empty() {
         let title = "ignored keys, they differ between two runs of the same version";

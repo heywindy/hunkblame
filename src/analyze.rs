@@ -94,6 +94,9 @@ pub struct Analysis {
     /// the groups could not make up for it.
     pub capped: bool,
     pub unstable_columns: Vec<String>,
+    /// Whether some of them have another name in each run. Then no column that
+    /// neither version prints counts as an effect.
+    pub passing_columns: bool,
     pub unstable_keys: Vec<Key>,
     pub runs: usize,
 }
@@ -669,12 +672,12 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
     };
     let ends = keys([&old, &new]);
     let same = |a: &Table, b: &Table| {
-        if let (Some(x), Some(y)) = (names(a), names(b)) {
-            if x != y {
-                return false;
-            }
+        let (x, y) = (names(a), names(b));
+        if x.is_some() && y.is_some() && x != y {
+            return false;
         }
-        let columns = unstable.stable_columns(a);
+        let stable = |name: &String| !unstable.columns.contains(name);
+        let columns: Vec<String> = x.into_iter().flatten().filter(stable).collect();
         let (x, y) = (a.view(&columns), b.view(&columns));
         let mut keys = keys([a, b]).into_iter();
         keys.all(|key| unstable.ignores(key, &ends) || x.same(&y, key))
@@ -759,6 +762,7 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
         failures,
         capped,
         unstable_columns: unstable.columns.iter().cloned().collect(),
+        passing_columns: !unstable.passing.is_empty(),
         unstable_keys: sorted(&unstable.keys),
         runs: runner.runs,
         key_columns: runner.key,

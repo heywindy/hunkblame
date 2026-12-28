@@ -137,7 +137,7 @@ fn table(a: &Analysis, changes: &[&Change]) -> String {
     let mut out = format!("\n{}{}", row(names.chain(words)), row(rule));
     for change in changes {
         let (what, old, new) = report::change_parts(a, change);
-        let key = change.key.iter().map(|v| cell(&report::cell_text(v, 0)));
+        let key = change.key.iter().map(|v| cell(&report::key_cell(v)));
         let parts = match change.kind {
             Kind::Added => ["added".to_owned(), old, new],
             Kind::Removed => ["removed".to_owned(), old, new],
