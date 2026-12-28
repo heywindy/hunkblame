@@ -34,22 +34,18 @@ enum Segment {
 }
 
 /// How a file is put together from edits.
-enum File {
-    /// Shared lines and edits. The flags tell which version ends with a newline.
-    Lines {
-        segments: Vec<Segment>,
-        old_newline: bool,
-        new_newline: bool,
-    },
+enum Parts {
     /// One edit that swaps the whole file.
-    Whole { edit: usize, versions: Versions },
+    Whole(usize),
+    /// Shared lines and edits.
+    Lines(Vec<Segment>),
 }
 
 /// Both versions of the files that differ, as shared lines and edits.
 #[derive(Default)]
 pub struct Patch {
     pub hunks: Vec<Hunk>,
-    files: Vec<File>,
+    files: Vec<(Versions, Parts)>,
 }
 
 /// Splits a file into lines.
@@ -61,10 +57,18 @@ fn lines(text: &[u8]) -> Lines {
     lines
 }
 
+/// A line without its carriage return, so that a file saved with other line
+/// ends is not one big edit.
+fn content(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
 /// Finds the blocks of adjacent differing lines.
-fn blocks(old: &[Vec<u8>], new: &[Vec<u8>]) -> Vec<(Range<usize>, Range<usize>)> {
+fn blocks(old: &Lines, new: &Lines) -> Vec<(Range<usize>, Range<usize>)> {
+    let old: Vec<&[u8]> = old.iter().map(|line| content(line)).collect();
+    let new: Vec<&[u8]> = new.iter().map(|line| content(line)).collect();
     let mut blocks: Vec<(Range<usize>, Range<usize>)> = Vec::new();
-    for op in similar::capture_diff_slices(Algorithm::Myers, old, new) {
+    for op in similar::capture_diff_slices(Algorithm::Myers, &old, &new) {
         let (tag, o, n) = op.as_tag_tuple();
         match blocks.last_mut() {
             _ if tag == DiffTag::Equal => {}
@@ -95,10 +99,10 @@ impl Patch {
     /// is a single edit.
     fn add(&mut self, file: Versions) {
         let binary = |side: &Option<Vec<u8>>| side.as_ref().is_some_and(|text| text.contains(&0));
-        let file = match (&file.old, &file.new) {
+        let parts = match (&file.old, &file.new) {
             (old, new) if old == new => return,
             (Some(old), Some(new)) if !binary(&file.old) && !binary(&file.new) => {
-                self.diff(&file.path, old, new)
+                Parts::Lines(self.diff(&file.path, old, new))
             }
             _ => {
                 let note = match (&file.old, &file.new) {
@@ -118,19 +122,16 @@ impl Patch {
                     new_lines: show(&file.new),
                     note: Some(note),
                 });
-                File::Whole {
-                    edit: self.hunks.len() - 1,
-                    versions: file,
-                }
+                Parts::Whole(self.hunks.len() - 1)
             }
         };
-        self.files.push(file);
+        self.files.push((file, parts));
     }
 
     /// Diffs two texts by line. A block with as many old as new lines becomes
     /// one edit per line pair; any other block stays whole.
-    fn diff(&mut self, path: &str, old_text: &[u8], new_text: &[u8]) -> File {
-        let (old, new) = (lines(old_text), lines(new_text));
+    fn diff(&mut self, path: &str, old: &[u8], new: &[u8]) -> Vec<Segment> {
+        let (old, new) = (lines(old), lines(new));
         let mut segments = Vec::new();
         let mut done = 0;
         for (o, n) in blocks(&old, &new) {
@@ -142,7 +143,8 @@ impl Patch {
                 vec![(o, n)]
             };
             for (o, n) in pairs {
-                if old[o.clone()] == new[n.clone()] {
+                let same = |(a, b): (&Vec<u8>, &Vec<u8>)| content(a) == content(b);
+                if o.len() == n.len() && old[o.clone()].iter().zip(&new[n.clone()]).all(same) {
                     segments.push(Segment::Same(old[o].to_vec()));
                     continue;
                 }
@@ -158,11 +160,7 @@ impl Patch {
             }
         }
         segments.push(Segment::Same(old[done..].to_vec()));
-        File::Lines {
-            segments,
-            old_newline: old_text.ends_with(b"\n"),
-            new_newline: new_text.ends_with(b"\n"),
-        }
+        segments
     }
 
     /// The set holding every edit.
@@ -174,19 +172,13 @@ impl Patch {
     /// does not exist in that version. No edits gives the old file and all
     /// edits the new one, byte for byte.
     pub fn apply(&self, file: usize, set: u64) -> Option<Vec<u8>> {
-        let (segments, newline) = match &self.files[file] {
-            File::Whole { edit, versions } if set >> edit & 1 == 1 => return versions.new.clone(),
-            File::Whole { versions, .. } => return versions.old.clone(),
-            File::Lines {
-                segments,
-                new_newline,
-                ..
-            } if set != 0 && set == self.all() => (segments, *new_newline),
-            File::Lines {
-                segments,
-                old_newline,
-                ..
-            } => (segments, *old_newline),
+        let (versions, parts) = &self.files[file];
+        let segments = match parts {
+            _ if set == 0 => return versions.old.clone(),
+            _ if set == self.all() => return versions.new.clone(),
+            Parts::Whole(edit) if set >> edit & 1 == 1 => return versions.new.clone(),
+            Parts::Whole(_) => return versions.old.clone(),
+            Parts::Lines(segments) => segments,
         };
         let mut text = Vec::new();
         for segment in segments {
@@ -200,7 +192,11 @@ impl Patch {
                 text.push(b'\n');
             }
         }
-        if !newline {
+        if !versions
+            .old
+            .as_ref()
+            .is_some_and(|old| old.ends_with(b"\n"))
+        {
             text.pop();
         }
         Some(text)
@@ -256,6 +252,14 @@ mod tests {
         assert_eq!(added.hunks[0].new_lines.len(), 2);
         let deleted = patch(Some("a\nb\n"), None);
         assert_eq!(deleted.hunks[0].note, Some("deleted file"));
+    }
+
+    #[test]
+    fn other_line_ends_are_not_an_edit() {
+        assert_eq!(patch(Some("a\nb\n"), Some("a\r\nb\r\n")).hunks.len(), 0);
+        let mixed = patch(Some("a\nb\nc\n"), Some("a\r\nx\r\nc\r\n"));
+        assert_eq!(mixed.hunks.len(), 1);
+        assert_eq!(mixed.hunks[0].old_start, 2);
     }
 
     #[test]

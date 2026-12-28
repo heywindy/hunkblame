@@ -29,8 +29,10 @@ fn windows_line_ends() {
 #[test]
 fn only_the_line_ends_differ() {
     let dir = workspace("select 1 as id;\n", "select 1 as id;\r\n");
-    let text = String::from_utf8(hunkblame(dir.path(), RUN, &[]).stdout).unwrap();
-    assert!(text.contains("    + select 1 as id;\\r\n"), "{text}");
+    let out = hunkblame(dir.path(), RUN, &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("0 changes, 0 edits, 0 runs\n"), "{text}");
 }
 
 #[test]

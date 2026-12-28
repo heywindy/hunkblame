@@ -1,4 +1,4 @@
-"""Breaks a copy of the source in 12 ways; every break must turn its cases red.
+"""Breaks a copy of the source in 13 ways; every break must turn its cases red.
 
 Run from the repository root: python3 tests/mutants.py
 """
@@ -16,7 +16,8 @@ WORKERS = 4
 
 MUTANTS = [
     ("no line pairing", "hunks.rs", "if o.len() == n.len() {", "if o.is_empty() && n.is_empty() {", [2, 3]),
-    ("no grouping of dependent edits", "analyze.rs", "if runner.works(1 << i) {", "if i < count {", [4]),
+    ("no grouping of dependent edits", "analyze.rs", "let capped = grouping.search().is_none();", "grouping.finish(); let capped = false;", [4, 7, 8]),
+    ("no search for pairs", "analyze.rs", "self.join_pairs()?;", "", [7]),
     ("unstable columns kept", "analyze.rs", "unstable.columns.extend(found);", "drop(found);", [5]),
     ("enough means differs from old", "analyze.rs", "if alone.as_ref().is_some_and(|view| reached(view, unit)) {",
      "let turned = Unit { key: unit.key.clone(), kind: unit.kind.clone(), old: unit.new.clone(), new: unit.old.clone(), enough: vec![], needed: vec![] };"
@@ -26,7 +27,7 @@ MUTANTS = [
     ("cells not compared", "analyze.rs", ".filter(|(_, (x, y))| x != y)", ".filter(|(_, (x, y))| x != y && x.is_empty() && y.is_empty())", [2, 4]),
     ("no_effect tested one way", "analyze.rs", "if same(&alone, &old) && same(&without, &new) {", "if same(&alone, &old) {", [1]),
     ("zero rows is an error", "table.rs", "return Ok(Table::default());", 'return Err("empty".into());', [3]),
-    ("masked keys dropped", "analyze.rs", "masked.extend(", "Vec::new().extend(", [1, 3]),
+    ("masked keys dropped", "analyze.rs", "masked.extend(sorted(hidden)", "masked.extend(Vec::<Key>::new()", [1, 3]),
     ("added compared by content", "analyze.rs", "if !without.as_ref().is_some_and(|view| reached(view, unit)) {",
      "if !without.as_ref().is_some_and(|view| reached(view, unit) && (unit.kind != Kind::Added || view.same(&new_view, &unit.key))) {", [2]),
     ("rows compared by count", "analyze.rs", "(x, y) if x == y => Vec::new(),", "(x, y) if x.len() == y.len() => Vec::new(),", [6]),

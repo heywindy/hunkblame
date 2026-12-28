@@ -11,7 +11,7 @@ mod run;
 mod table;
 
 use clap::Parser;
-use std::io::Write;
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -38,6 +38,9 @@ struct Args {
     /// Seconds allowed for each run
     #[arg(long, default_value_t = 60)]
     timeout: u64,
+    /// Most runs of the command; more are only needed when edits depend on each other
+    #[arg(long, default_value_t = 300)]
+    max_runs: usize,
 }
 
 /// Whether a path is a pipe made by the shell, as in `<(git show main:q.sql)`.
@@ -54,8 +57,9 @@ fn script_name(old: &Path, new: &Path) -> String {
     name.map_or("script".into(), |name| name.to_string_lossy().into_owned())
 }
 
-/// Reads both scripts, analyses them and returns the report and whether anything changed.
-fn hunkblame(args: Args) -> Result<(String, bool), String> {
+/// Reads both scripts, analyses them and prints the report. Returns whether
+/// anything changed.
+fn hunkblame(args: Args) -> Result<bool, String> {
     let read = |path: &PathBuf| {
         std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
     };
@@ -75,25 +79,24 @@ fn hunkblame(args: Args) -> Result<(String, bool), String> {
         name: script_name(&args.old, &args.new),
     };
     let timeout = Duration::from_secs(args.timeout);
-    let runner = run::Runner::new(&patch, place, args.run, args.key, timeout)?;
-    let analysis = analyze::analyze(runner)?;
-    let text = if args.json {
-        report::json(&patch, &analysis)
+    let key = args.key.iter().map(|name| name.trim().to_owned()).collect();
+    let runner = run::Runner::new(&patch, place, args.run, key, timeout)?;
+    let analysis = analyze::analyze(runner, args.max_runs)?;
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    let written = if args.json {
+        report::json(&mut out, &patch, &analysis)
     } else {
-        report::text(&patch, &analysis)
+        out.write_all(report::text(&patch, &analysis).as_bytes())
     };
-    Ok((text, analysis.changed()))
+    match written.and_then(|()| out.flush()) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("cannot write the report: {e}")),
+        _ => Ok(analysis.changed()),
+    }
 }
 
 fn main() -> ExitCode {
     match hunkblame(Args::parse()) {
-        Ok((text, changed)) => match std::io::stdout().write_all(text.as_bytes()) {
-            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
-                eprintln!("hunkblame: cannot write the report: {e}");
-                ExitCode::from(2)
-            }
-            _ => ExitCode::from(u8::from(changed)),
-        },
+        Ok(changed) => ExitCode::from(u8::from(changed)),
         Err(message) => {
             eprintln!("hunkblame: {message}");
             ExitCode::from(2)

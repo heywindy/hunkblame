@@ -1,11 +1,13 @@
 //! Prints the analysis as text or as JSON.
 
-use crate::analyze::{Analysis, Cause, Change, Kind, Value};
+use crate::analyze::{Analysis, Cause, Change, Column, Failure, Kind, Value};
 use crate::hunks::{Hunk, Patch};
 use crate::table::Key;
 use serde_json::{json, Map, Value as Json};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::io;
 
 /// Most keys printed under one cause.
 pub const MAX_KEYS: usize = 5;
@@ -15,9 +17,15 @@ const MAX_LINES: usize = 20;
 const MAX_CELL: usize = 60;
 
 /// The heading over edits that change nothing.
-pub const NO_EFFECT: &str = "no effect on these rows (row order is not compared)";
+pub const NO_EFFECT: &str =
+    "no effect on the compared rows and columns, applied alone or left out (row order is not compared)";
 /// The heading over keys on which edits cancel out.
 pub const MASKED: &str = "masked: these keys end up unchanged only because edits cancel out";
+/// The heading over edits whose own effect is not in the final output.
+pub const OVERRIDDEN: &str =
+    "overridden: applied alone or left out these give other output, but no change above needs them";
+/// The heading over the errors of trial runs.
+pub const FAILED: &str = "trial runs that failed";
 
 /// Makes control characters visible, except tabs.
 fn visible(text: &str) -> String {
@@ -29,21 +37,13 @@ fn visible(text: &str) -> String {
     text.chars().map(show).collect()
 }
 
-/// The lines of an edit with `-` or `+` in front. A carriage return is only
-/// shown when it is part of the difference.
+/// The lines of an edit with `-` or `+` in front.
 pub fn diff_lines(hunk: &Hunk) -> Vec<String> {
-    let mut all = hunk.old_lines.iter().chain(&hunk.new_lines);
-    let windows = all.all(|line| line.ends_with(b"\r"));
     let mut shown = Vec::new();
     for (sign, lines) in [('-', &hunk.old_lines), ('+', &hunk.new_lines)] {
         for line in lines.iter().take(MAX_LINES) {
-            let line = String::from_utf8_lossy(line);
-            let line = if windows {
-                &line[..line.len() - 1]
-            } else {
-                &line
-            };
-            shown.push(format!("{sign} {}", visible(line)));
+            let line = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line));
+            shown.push(format!("{sign} {}", visible(&line)));
         }
         if lines.len() > MAX_LINES {
             let more = plural(lines.len() - MAX_LINES, "more line");
@@ -78,22 +78,28 @@ pub fn numbers(a: &Analysis, groups: &[usize]) -> Vec<usize> {
     all
 }
 
-/// The groups a cause mentions.
-pub fn mentioned(cause: &Cause) -> Vec<usize> {
-    match cause {
-        Cause::One(g) => vec![*g],
-        Cause::Any(groups) | Cause::Together(groups) => groups.clone(),
-        Cause::Mixed { enough, needed } => [enough.as_slice(), needed].concat(),
-    }
+/// Everything that has the same cause.
+pub struct Section<'a> {
+    pub cause: &'a Cause,
+    pub columns: Vec<&'a Column>,
+    pub changes: Vec<&'a Change>,
 }
 
-/// The changes under each cause, single causes first.
-pub fn by_cause(a: &Analysis) -> Vec<(&Cause, Vec<&Change>)> {
-    let mut causes: BTreeMap<&Cause, Vec<&Change>> = BTreeMap::new();
-    for change in &a.changes {
-        causes.entry(&change.cause).or_default().push(change);
+/// The columns and changes under each cause, single causes first.
+pub fn by_cause(a: &Analysis) -> Vec<Section<'_>> {
+    let mut causes: BTreeMap<&Cause, (Vec<&Column>, Vec<&Change>)> = BTreeMap::new();
+    for column in &a.columns {
+        causes.entry(&column.cause).or_default().0.push(column);
     }
-    causes.into_iter().collect()
+    for change in &a.changes {
+        causes.entry(&change.cause).or_default().1.push(change);
+    }
+    let section = |(cause, (columns, changes))| Section {
+        cause,
+        columns,
+        changes,
+    };
+    causes.into_iter().map(section).collect()
 }
 
 /// The first `MAX_KEYS` keys of some changes with their changes, and how many
@@ -146,70 +152,131 @@ fn json_value(a: &Analysis, value: &Value) -> Json {
     }
 }
 
-/// One change as JSON. A mixed cause also lists `enough` and `needed`.
-fn json_change(a: &Analysis, change: &Change) -> Json {
-    let column = match &change.kind {
-        Kind::Cell(column) => Some(&a.shared_columns[*column]),
-        _ => None,
-    };
-    let cause = match &change.cause {
+/// A cause as JSON fields. A mixed cause also lists `enough` and `needed`.
+fn json_cause(a: &Analysis, cause: &Cause) -> Map<String, Json> {
+    let name = match cause {
         Cause::One(_) => "one",
         Cause::Any(_) => "any",
         Cause::Together(_) => "together",
         Cause::Mixed { .. } => "mixed",
     };
-    let mut object = Map::new();
-    object.insert("key".into(), json_key(a, &change.key));
-    object.insert("kind".into(), json!(kind_name(&change.kind)));
-    object.insert("column".into(), json!(column));
-    object.insert("old".into(), json_value(a, &change.old));
-    object.insert("new".into(), json_value(a, &change.new));
-    object.insert("cause".into(), json!(cause));
-    let hunks = numbers(a, &mentioned(&change.cause));
-    object.insert("hunks".into(), json!(hunks));
-    if let Cause::Mixed { enough, needed } = &change.cause {
-        object.insert("enough".into(), json!(numbers(a, enough)));
-        object.insert("needed".into(), json!(numbers(a, needed)));
+    let mut fields = Map::new();
+    fields.insert("cause".into(), json!(name));
+    fields.insert("hunks".into(), json!(numbers(a, &cause.groups())));
+    if let Cause::Mixed { enough, needed } = cause {
+        fields.insert("enough".into(), json!(numbers(a, enough)));
+        fields.insert("needed".into(), json!(numbers(a, needed)));
     }
-    Json::Object(object)
+    fields
 }
 
-/// The whole analysis as JSON.
-pub fn json(patch: &Patch, a: &Analysis) -> String {
+/// One change as JSON.
+fn json_change(a: &Analysis, change: &Change) -> Json {
+    let column = match &change.kind {
+        Kind::Cell(column) => Some(&a.shared_columns[*column]),
+        _ => None,
+    };
+    let mut fields = json_cause(a, &change.cause);
+    fields.insert("key".into(), json_key(a, &change.key));
+    fields.insert("kind".into(), json!(kind_name(&change.kind)));
+    fields.insert("column".into(), json!(column));
+    fields.insert("old".into(), json_value(a, &change.old));
+    fields.insert("new".into(), json_value(a, &change.new));
+    Json::Object(fields)
+}
+
+/// One column that only one version prints, as JSON.
+fn json_column(a: &Analysis, column: &Column) -> Json {
+    let kind = if column.added { "added" } else { "removed" };
+    let mut fields = json_cause(a, &column.cause);
+    fields.insert("column".into(), json!(column.name));
+    fields.insert("kind".into(), json!(kind));
+    Json::Object(fields)
+}
+
+/// One edit as JSON.
+fn json_hunk(number: usize, hunk: &Hunk) -> Json {
     let text = |lines: &[Vec<u8>]| -> Vec<String> {
-        let lines = lines
-            .iter()
-            .map(|l| String::from_utf8_lossy(l).into_owned());
-        lines.collect()
+        let lines = lines.iter().map(|line| String::from_utf8_lossy(line));
+        lines.map(|line| line.into_owned()).collect()
     };
-    let hunk = |(i, h): (usize, &Hunk)| {
-        json!({
-            "id": i + 1,
-            "path": h.path,
-            "note": h.note,
-            "old_start": h.old_start,
-            "old_lines": text(&h.old_lines),
-            "new_start": h.new_start,
-            "new_lines": text(&h.new_lines),
-        })
-    };
+    json!({
+        "id": number,
+        "path": hunk.path,
+        "note": hunk.note,
+        "old_start": hunk.old_start,
+        "old_lines": text(&hunk.old_lines),
+        "new_start": hunk.new_start,
+        "new_lines": text(&hunk.new_lines),
+    })
+}
+
+/// Writes a list as a JSON field with one item per line.
+fn write_list(
+    out: &mut impl io::Write,
+    name: &str,
+    items: impl Iterator<Item = Json>,
+) -> io::Result<()> {
+    write!(out, "  \"{name}\": [")?;
+    let mut before = "\n    ";
+    let mut after = "";
+    for item in items {
+        write!(out, "{before}{item}")?;
+        (before, after) = (",\n    ", "\n  ");
+    }
+    writeln!(out, "{after}],")
+}
+
+/// Writes the whole analysis as JSON, piece by piece, because there may be
+/// very many changes.
+pub fn json(out: &mut impl io::Write, patch: &Patch, a: &Analysis) -> io::Result<()> {
+    let hunks = patch.hunks.iter().enumerate();
     let groups = 0..a.groups.len();
-    let masked = a.masked.iter();
-    let report = json!({
-        "hunks": patch.hunks.iter().enumerate().map(hunk).collect::<Vec<_>>(),
-        "groups": groups.map(|g| numbers(a, &[g])).collect::<Vec<_>>(),
-        "changes": a.changes.iter().map(|c| json_change(a, c)).collect::<Vec<_>>(),
-        "no_effect": numbers(a, &a.no_effect),
-        "masked": masked
-            .map(|(g, key)| json!({"hunks": numbers(a, &[*g]), "key": json_key(a, key)}))
-            .collect::<Vec<_>>(),
-        "unstable_columns": a.unstable_columns,
-        "unstable_keys": a.unstable_keys.iter().map(|k| json_key(a, k)).collect::<Vec<_>>(),
-        "only_old_columns": a.only_old,
-        "only_new_columns": a.only_new,
-        "runs": a.runs,
+    let failures = a.failures.iter().map(|failure| {
+        let hunks: Vec<usize> = failure.hunks.iter().map(|i| i + 1).collect();
+        json!({"hunks": hunks, "alone": failure.alone, "error": failure.reason})
     });
-    format!("{report:#}\n")
+    let masked = a.masked.iter();
+    let masked =
+        masked.map(|(g, key)| json!({"hunks": numbers(a, &[*g]), "key": json_key(a, key)}));
+    let names = |added: bool| {
+        let columns = a.columns.iter().filter(move |c| c.added == added);
+        columns.map(|c| json!(c.name))
+    };
+    writeln!(out, "{{")?;
+    write_list(out, "hunks", hunks.map(|(i, hunk)| json_hunk(i + 1, hunk)))?;
+    write_list(out, "groups", groups.map(|g| json!(numbers(a, &[g]))))?;
+    write_list(out, "changes", a.changes.iter().map(|c| json_change(a, c)))?;
+    write_list(out, "columns", a.columns.iter().map(|c| json_column(a, c)))?;
+    write_list(out, "only_old_columns", names(false))?;
+    write_list(out, "only_new_columns", names(true))?;
+    write_list(
+        out,
+        "no_effect",
+        numbers(a, &a.no_effect).into_iter().map(Json::from),
+    )?;
+    write_list(out, "masked", masked)?;
+    write_list(
+        out,
+        "overridden",
+        numbers(a, &a.overridden).into_iter().map(Json::from),
+    )?;
+    write_list(out, "failed_runs", failures)?;
+    write_list(
+        out,
+        "unstable_columns",
+        a.unstable_columns.iter().map(|c| json!(c)),
+    )?;
+    write_list(
+        out,
+        "unstable_keys",
+        a.unstable_keys.iter().map(|k| json_key(a, k)),
+    )?;
+    writeln!(
+        out,
+        "  \"capped\": {},\n  \"runs\": {}\n}}",
+        a.capped, a.runs
+    )
 }
 
 /// `1 row`, `2 rows`.
@@ -217,9 +284,9 @@ pub fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
-/// The first line of a report.
+/// The first line of a report. An added or removed column counts as a change.
 pub fn summary(patch: &Patch, a: &Analysis) -> String {
-    let changes = plural(a.changes.len(), "change");
+    let changes = plural(a.changes.len() + a.columns.len(), "change");
     let edits = plural(patch.hunks.len(), "edit");
     format!("{changes}, {edits}, {}", plural(a.runs, "run"))
 }
@@ -242,9 +309,12 @@ pub fn heading(a: &Analysis, cause: &Cause, mark: &str) -> String {
         }
     };
     match cause {
-        Cause::One(_) => format!("because of {}", names(&mentioned(cause), "")),
+        Cause::One(group) => format!("because of {}", names(&[*group], "")),
         Cause::Any(groups) => format!("any one is enough: {}", names(groups, " or ")),
         Cause::Together(groups) => format!("needs all of: {}", names(groups, " and ")),
+        Cause::Mixed { enough, needed } if enough.is_empty() && needed.is_empty() => {
+            "mixed: no edit is enough alone, and none is needed".to_owned()
+        }
         Cause::Mixed { enough, needed } => format!(
             "mixed: enough alone: {}; needed: {}",
             names(enough, ", "),
@@ -257,7 +327,7 @@ pub fn heading(a: &Analysis, cause: &Cause, mark: &str) -> String {
 fn key_text(a: &Analysis, key: &Key) -> String {
     let pairs = a.key_columns.iter().zip(key);
     let pairs: Vec<String> = pairs
-        .map(|(c, v)| format!("{c}={}", cell_text(v, 0)))
+        .map(|(c, v)| format!("{}={}", visible(c), cell_text(v, 0)))
         .collect();
     pairs.join(", ")
 }
@@ -302,15 +372,40 @@ pub fn cell_pair(old: &str, new: &str) -> (String, String) {
     (cell_text(old, start), cell_text(new, start))
 }
 
+/// The rows of each list that the other lacks. Both lists are sorted.
+fn differing_rows<'a>(
+    old: &'a [Vec<String>],
+    new: &'a [Vec<String>],
+) -> (Vec<&'a Vec<String>>, Vec<&'a Vec<String>>) {
+    let (mut left, mut right) = (old.iter().peekable(), new.iter().peekable());
+    let (mut lost, mut gained) = (Vec::new(), Vec::new());
+    loop {
+        let order = match (left.peek(), right.peek()) {
+            (None, None) => return (lost, gained),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(a), Some(b)) => a.cmp(b),
+        };
+        match order {
+            Ordering::Less => lost.extend(left.next()),
+            Ordering::Greater => gained.extend(right.next()),
+            Ordering::Equal => {
+                left.next();
+                right.next();
+            }
+        }
+    }
+}
+
 /// The columns in which two lists of rows differ, or all of them when only the
 /// combination of values differs.
-fn differing_columns(old: &[Vec<String>], new: &[Vec<String>]) -> Vec<usize> {
-    let column = |rows: &[Vec<String>], i: usize| {
+fn differing_columns(old: &[&Vec<String>], new: &[&Vec<String>]) -> Vec<usize> {
+    let column = |rows: &[&Vec<String>], i: usize| {
         let mut cells: Vec<String> = rows.iter().map(|row| row[i].clone()).collect();
         cells.sort_unstable();
         cells
     };
-    let all: Vec<usize> = (0..old.first().map_or(0, Vec::len)).collect();
+    let all: Vec<usize> = (0..old.first().map_or(0, |row| row.len())).collect();
     let differing = all.iter().filter(|i| column(old, **i) != column(new, **i));
     let differing: Vec<usize> = differing.copied().collect();
     if differing.is_empty() {
@@ -320,27 +415,29 @@ fn differing_columns(old: &[Vec<String>], new: &[Vec<String>]) -> Vec<usize> {
     }
 }
 
-/// What a change is about, and its old and new value, for display.
+/// What a change is about, and its old and new value, for display. Of several
+/// rows with one key only those that differ are shown.
 pub fn change_parts(a: &Analysis, change: &Change) -> (String, String, String) {
     match (&change.kind, &change.old, &change.new) {
         (Kind::Cell(column), Value::Cell(old), Value::Cell(new)) => {
             let (old, new) = cell_pair(old, new);
-            (a.shared_columns[*column].clone(), old, new)
+            (visible(&a.shared_columns[*column]), old, new)
         }
         (_, Value::Rows(old), Value::Rows(new)) => {
-            let columns = differing_columns(old, new);
-            let row = |row: &Vec<String>| {
+            let (old, new) = differing_rows(old, new);
+            let columns = differing_columns(&old, &new);
+            let row = |row: &&Vec<String>| {
                 let cells = columns.iter().map(|i| cell_text(&row[*i], 0));
                 format!("({})", cells.collect::<Vec<_>>().join(", "))
             };
-            let list = |rows: &[Vec<String>]| {
+            let list = |rows: &[&Vec<String>]| {
                 let shown: Vec<String> = rows.iter().take(MAX_KEYS).map(row).collect();
                 let dots = if rows.len() > MAX_KEYS { " ..." } else { "" };
                 shown.join(" ") + dots
             };
-            let names = columns.iter().map(|i| a.shared_columns[*i].as_str());
+            let names = columns.iter().map(|i| visible(&a.shared_columns[*i]));
             let names = names.collect::<Vec<_>>().join(", ");
-            (names, list(old), list(new))
+            (names, list(&old), list(&new))
         }
         (_, old, new) => {
             let rows = |value: &Value| match value {
@@ -361,22 +458,51 @@ fn write_hunk(out: &mut String, patch: &Patch, number: usize) {
     }
 }
 
-/// The remarks at the end of a report: what was not compared, and why.
+/// What a reader must know before the changes: what was not compared, and
+/// whether the groups are only a guess. Each note has a title and a text.
 pub fn notes(a: &Analysis) -> Vec<(&'static str, String)> {
     let keys: Vec<&Key> = a.unstable_keys.iter().collect();
+    let columns: Vec<String> = a.unstable_columns.iter().map(|c| visible(c)).collect();
+    let limit =
+        "all edits that still failed were put in one group; a higher --max-runs may split it";
     let notes = vec![
-        ("columns only in the old output", a.only_old.join(", ")),
-        ("columns only in the new output", a.only_new.join(", ")),
         (
             "ignored columns, they differ between two runs of the same version",
-            a.unstable_columns.join(", "),
+            columns.join(", "),
         ),
         (
             "ignored keys, they differ between two runs of the same version",
             key_list(a, &keys),
         ),
+        (
+            "run limit reached",
+            if a.capped {
+                limit.to_owned()
+            } else {
+                String::new()
+            },
+        ),
     ];
     notes.into_iter().filter(|n| !n.1.is_empty()).collect()
+}
+
+/// The trial runs that failed, as `only #3: ...` or `without #3: ...`.
+pub fn failed_runs(a: &Analysis, mark: &str) -> Vec<String> {
+    let line = |failure: &Failure| {
+        let word = if failure.alone { "only" } else { "without" };
+        let names = failure.hunks.iter().map(|i| format!("{mark}{}", i + 1));
+        let names: Vec<String> = names.collect();
+        format!("{word} {}: {}", names.join("+"), visible(&failure.reason))
+    };
+    a.failures.iter().map(line).collect()
+}
+
+/// How much a section holds, as `1 column, 2 keys`.
+pub fn section_size(columns: usize, keys: usize) -> String {
+    let parts = [(columns, "column"), (keys, "key")];
+    let parts = parts.into_iter().filter(|(n, _)| *n > 0);
+    let parts: Vec<String> = parts.map(|(n, word)| plural(n, word)).collect();
+    parts.join(", ")
 }
 
 /// The keys that each group acts on although they end up unchanged.
@@ -393,12 +519,20 @@ pub fn masked_keys(a: &Analysis) -> Vec<(usize, String)> {
 /// The whole analysis as text, grouped by cause.
 pub fn text(patch: &Patch, a: &Analysis) -> String {
     let mut out = summary(patch, a) + "\n";
-    for (cause, changes) in by_cause(a) {
-        let (shown, keys) = first_keys(&changes);
-        let title = heading(a, cause, "#");
-        let _ = writeln!(out, "\n{title} ({})", plural(keys, "key"));
-        for number in numbers(a, &mentioned(cause)) {
+    for (title, note) in notes(a) {
+        let _ = writeln!(out, "{title}: {note}");
+    }
+    for section in by_cause(a) {
+        let (shown, keys) = first_keys(&section.changes);
+        let title = heading(a, section.cause, "#");
+        let size = section_size(section.columns.len(), keys);
+        let _ = writeln!(out, "\n{title} ({size})");
+        for number in numbers(a, &section.cause.groups()) {
             write_hunk(&mut out, patch, number);
+        }
+        for column in section.columns {
+            let what = if column.added { "added" } else { "removed" };
+            let _ = writeln!(out, "  column {}  {what}", visible(&column.name));
         }
         for change in shown {
             let (what, old, new) = change_parts(a, change);
@@ -414,10 +548,12 @@ pub fn text(patch: &Patch, a: &Analysis) -> String {
             let _ = writeln!(out, "  and {}", plural(keys - MAX_KEYS, "more key"));
         }
     }
-    if !a.no_effect.is_empty() {
-        let _ = writeln!(out, "\n{NO_EFFECT}");
-        for number in numbers(a, &a.no_effect) {
-            write_hunk(&mut out, patch, number);
+    for (title, groups) in [(NO_EFFECT, &a.no_effect), (OVERRIDDEN, &a.overridden)] {
+        if !groups.is_empty() {
+            let _ = writeln!(out, "\n{title}");
+            for number in numbers(a, groups) {
+                write_hunk(&mut out, patch, number);
+            }
         }
     }
     let masked = masked_keys(a);
@@ -427,8 +563,15 @@ pub fn text(patch: &Patch, a: &Analysis) -> String {
             let _ = writeln!(out, "  {}  {keys}", group_name(a, g, "#"));
         }
     }
-    for (label, list) in notes(a) {
-        let _ = writeln!(out, "\n{label}: {list}");
+    let failed = failed_runs(a, "#");
+    if !failed.is_empty() {
+        let _ = writeln!(out, "\n{FAILED}");
+        for line in failed.iter().take(MAX_LINES) {
+            let _ = writeln!(out, "  {line}");
+        }
+        if failed.len() > MAX_LINES {
+            let _ = writeln!(out, "  and {} more", failed.len() - MAX_LINES);
+        }
     }
     out
 }

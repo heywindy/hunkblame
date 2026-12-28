@@ -88,7 +88,11 @@ impl Place {
                 let path = dir.join(name);
                 std::fs::write(&path, patch.apply(0, set).unwrap_or_default())?;
                 let path = quote(&path.to_string_lossy());
-                Ok((command.replace("{file}", &path), None))
+                let forms = ["\"{file}\"", "'{file}'", "{file}"];
+                let command = forms
+                    .iter()
+                    .fold(command.to_owned(), |c, form| c.replace(form, &path));
+                Ok((command, None))
             }
         }
     }
@@ -177,10 +181,20 @@ impl<'a> Runner<'a> {
         self.known.extend(missing.into_iter().zip(results));
     }
 
+    /// Whether this version has been run.
+    pub fn knows(&self, set: u64) -> bool {
+        self.known.contains_key(&set)
+    }
+
     /// Whether this version runs.
     pub fn works(&mut self, set: u64) -> bool {
         self.fill(&[set]);
         self.known[&set].is_ok()
+    }
+
+    /// Why this version does not run, if it has been tried and does not.
+    pub fn error(&self, set: u64) -> Option<&String> {
+        self.known.get(&set)?.as_ref().err()
     }
 
     /// The output of this version, or why it does not run.

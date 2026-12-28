@@ -2,6 +2,7 @@
 
 use crate::run::Runner;
 use crate::table::{Key, Table, View};
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
 
 /// What changed at a key. A cell is given by its place in `shared_columns`.
@@ -43,20 +44,38 @@ pub struct Change {
     pub cause: Cause,
 }
 
+/// A column that only one of the two versions prints, with its cause.
+pub struct Column {
+    pub name: String,
+    pub added: bool,
+    pub cause: Cause,
+}
+
+/// A trial run that failed: some edits applied alone, or left out.
+pub struct Failure {
+    pub hunks: Vec<usize>,
+    pub alone: bool,
+    pub reason: String,
+}
+
 /// Everything the reports show.
 #[derive(Default)]
 pub struct Analysis {
     pub key_columns: Vec<String>,
     /// The columns that are compared: in both versions, stable, not in the key.
     pub shared_columns: Vec<String>,
-    pub only_old: Vec<String>,
-    pub only_new: Vec<String>,
+    pub columns: Vec<Column>,
     pub groups: Vec<Vec<usize>>,
     pub changes: Vec<Change>,
-    /// Groups that change nothing, alone or with the others.
+    /// Groups that change nothing when applied alone and when left out.
     pub no_effect: Vec<usize>,
     /// A group, and a key that ends up unchanged although the group acts on it.
     pub masked: Vec<(usize, Key)>,
+    /// Groups that do act on the output, but that nothing above depends on.
+    pub overridden: Vec<usize>,
+    pub failures: Vec<Failure>,
+    /// Whether the run limit cut the search for groups short.
+    pub capped: bool,
     pub unstable_columns: Vec<String>,
     pub unstable_keys: Vec<Key>,
     pub runs: usize,
@@ -65,7 +84,18 @@ pub struct Analysis {
 impl Analysis {
     /// Whether the output changed in rows or in columns.
     pub fn changed(&self) -> bool {
-        !(self.changes.is_empty() && self.only_old.is_empty() && self.only_new.is_empty())
+        !(self.changes.is_empty() && self.columns.is_empty())
+    }
+}
+
+impl Cause {
+    /// The groups it mentions.
+    pub fn groups(&self) -> Vec<usize> {
+        match self {
+            Cause::One(g) => vec![*g],
+            Cause::Any(groups) | Cause::Together(groups) => groups.clone(),
+            Cause::Mixed { enough, needed } => [enough.as_slice(), needed].concat(),
+        }
     }
 }
 
@@ -153,67 +183,216 @@ impl Unstable {
         stable.cloned().collect()
     }
 
-    /// Whether two outputs match in columns and rows, leaving out what is unstable.
+    /// Whether two outputs match in the names of their columns and in their
+    /// rows, leaving out what is unstable in the rows.
     fn same(&self, a: &Table, b: &Table) -> bool {
-        let (x, y) = (self.stable_columns(a), self.stable_columns(b));
-        let set = |columns: &[String]| columns.iter().cloned().collect::<BTreeSet<_>>();
-        if a.columns.is_some() && b.columns.is_some() && set(&x) != set(&y) {
-            return false;
+        if let (Some(x), Some(y)) = (&a.columns, &b.columns) {
+            if x.iter().collect::<BTreeSet<_>>() != y.iter().collect() {
+                return false;
+            }
         }
-        let (x, y) = (a.view(&x), b.view(&x));
+        let columns = self.stable_columns(a);
+        let (x, y) = (a.view(&columns), b.view(&columns));
         let mut keys = keys([a, b]).into_iter();
         keys.all(|key| self.keys.contains(key) || x.same(&y, key))
     }
 }
 
-/// The bit set of the edits in a group.
-fn bits(group: &[usize]) -> u64 {
-    group.iter().fold(0, |set, i| set | 1 << i)
+/// The smallest distance between an edit of one set and an edit of another.
+fn distance(a: u64, b: u64) -> u32 {
+    let near = |d: &u32| (a << d | a >> d) & b != 0;
+    (0..64).find(near).unwrap_or(64)
 }
 
-/// The smallest set around edit `i` that still runs, found by dropping other
-/// edits, farthest first and then lowest first, until none can be dropped.
-fn needed_by(runner: &mut Runner, i: usize, count: usize) -> u64 {
-    let mut order: Vec<usize> = (0..count).filter(|j| *j != i).collect();
-    order.sort_by_key(|j| std::cmp::Reverse(j.abs_diff(i)));
-    let mut set = runner.all();
-    loop {
-        let before = set;
-        for j in &order {
-            let smaller = set & !(1 << j);
-            if smaller != set && runner.works(smaller) {
-                set = smaller;
+/// The search for edits that only run together.
+struct Grouping<'r, 'p> {
+    runner: &'r mut Runner<'p>,
+    /// Bit sets, in the order of their lowest edit.
+    groups: Vec<u64>,
+    max_runs: usize,
+    failures: Vec<Failure>,
+}
+
+impl Grouping<'_, '_> {
+    /// The groups other than `group`, nearest first.
+    fn others(&self, group: u64) -> Vec<u64> {
+        let others = self.groups.iter().filter(|g| **g != group);
+        let mut others: Vec<u64> = others.copied().collect();
+        others.sort_by_key(|g| distance(group, *g));
+        others
+    }
+
+    /// Makes one group of all groups that have an edit in `set`.
+    fn join(&mut self, set: u64) {
+        let (joined, apart): (Vec<u64>, Vec<u64>) = self.groups.iter().partition(|g| *g & set != 0);
+        self.groups = apart;
+        self.groups.push(joined.iter().fold(0, |a, b| a | b));
+        self.groups.sort_by_key(|g| g.trailing_zeros());
+    }
+
+    /// Whether a version runs. `None` when trying it would use up the runs that
+    /// are needed later: one per group, and one more of each end.
+    fn attempt(&mut self, set: u64) -> Option<bool> {
+        let left = self.max_runs.saturating_sub(self.runner.runs);
+        let possible = self.runner.knows(set) || left >= self.groups.len() + 3;
+        possible.then(|| self.runner.works(set))
+    }
+
+    /// The versions with one group left out.
+    fn without(&self) -> Vec<u64> {
+        let all = self.runner.all();
+        self.groups.iter().map(|g| all & !g).collect()
+    }
+
+    /// Remembers why some of these versions failed. They hold one group each if
+    /// `alone`, and otherwise leave one group out.
+    fn note(&mut self, sets: &[u64], alone: bool) {
+        for set in sets {
+            let hunks = members(if alone {
+                *set
+            } else {
+                self.runner.all() & !set
+            });
+            let mut known = self.failures.iter();
+            if known.any(|f| f.alone == alone && f.hunks == hunks) {
+                continue;
+            }
+            self.failures
+                .extend(self.runner.error(*set).map(|error| Failure {
+                    hunks,
+                    alone,
+                    reason: reason(error).to_owned(),
+                }));
+        }
+    }
+
+    /// Runs what the analysis needs: each group alone, and each left out.
+    fn finish(&mut self) {
+        let (alone, without) = (self.groups.clone(), self.without());
+        self.runner.fill(&[alone.as_slice(), &without].concat());
+        self.note(&alone, true);
+        self.note(&without, false);
+    }
+
+    /// Step 1: joins each group that fails alone with the nearest group that
+    /// makes it run, until a whole pass joins nothing.
+    fn join_pairs(&mut self) -> Option<()> {
+        loop {
+            let before = self.groups.clone();
+            for group in &before {
+                if !self.groups.contains(group) || self.runner.works(*group) {
+                    continue;
+                }
+                for other in self.others(*group) {
+                    if self.attempt(group | other)? {
+                        self.join(group | other);
+                        break;
+                    }
+                }
+            }
+            if self.groups == before {
+                return Some(());
             }
         }
-        if set == before {
-            return set;
+    }
+
+    /// Step 2: joins each group that still fails with the smallest set of
+    /// others that makes it run. The set is found by dropping groups from the
+    /// new version, farthest first, until none can be dropped.
+    fn join_needed(&mut self) -> Option<()> {
+        while let Some(group) = self.first(|g| g) {
+            let mut others = self.others(group);
+            others.sort_by_key(|g| Reverse(distance(group, *g)));
+            let mut set = self.runner.all();
+            loop {
+                let before = set;
+                for other in &others {
+                    let smaller = set & !other;
+                    if smaller != set && self.attempt(smaller)? {
+                        set = smaller;
+                    }
+                }
+                if set == before {
+                    break;
+                }
+            }
+            self.join(set);
         }
+        Some(())
+    }
+
+    /// Step 3: joins each group that cannot be left out with the nearest group
+    /// that can be left out together with it, or everything if there is none.
+    fn join_inseparable(&mut self) -> Option<()> {
+        let all = self.runner.all();
+        self.finish();
+        while let Some(group) = self.first(|g| all & !g) {
+            let mut set = all;
+            for other in self.others(group) {
+                if self.attempt(all & !group & !other)? {
+                    set = group | other;
+                    break;
+                }
+            }
+            self.join(set);
+        }
+        Some(())
+    }
+
+    /// The first group for which the version named by `version` does not run.
+    fn first(&mut self, version: impl Fn(u64) -> u64) -> Option<u64> {
+        let runner = &mut *self.runner;
+        let mut groups = self.groups.iter().copied();
+        groups.find(|g| !runner.works(version(*g)))
+    }
+
+    /// Repeats the three steps until every group runs alone and can be left
+    /// out. `None` when the run limit is reached first.
+    fn search(&mut self) -> Option<()> {
+        self.runner.fill(&self.groups);
+        self.note(&self.groups.clone(), true);
+        loop {
+            self.join_pairs()?;
+            self.join_needed()?;
+            self.join_inseparable()?;
+            self.finish();
+            if self.first(|g| g).is_none() {
+                return Some(());
+            }
+        }
+    }
+
+    /// Joins all groups that still fail, for when the run limit is reached.
+    fn give_up(&mut self) {
+        let all = self.runner.all();
+        let runner = &self.runner;
+        let fails = |g: &&u64| runner.error(**g).or(runner.error(all & !**g)).is_some();
+        let failing = self.groups.iter().filter(fails).fold(0, |a, b| a | b);
+        self.join(failing);
+        self.finish();
     }
 }
 
-/// Puts edits that cannot run without each other in one group.
-fn group(runner: &mut Runner) -> Vec<Vec<usize>> {
-    let all = runner.all();
-    let count = all.count_ones() as usize;
-    let mut groups: Vec<u64> = (0..count).map(|i| 1 << i).collect();
-    runner.fill(&groups);
-    for i in 0..count {
-        if runner.works(1 << i) {
-            continue;
-        }
-        let set = needed_by(runner, i, count);
-        let (joined, apart): (Vec<u64>, Vec<u64>) = groups.iter().partition(|g| *g & set != 0);
-        groups = apart;
-        groups.push(joined.iter().fold(0, |a, b| a | b));
+/// The edits in a bit set.
+fn members(set: u64) -> Vec<usize> {
+    (0..64).filter(|i| set >> i & 1 == 1).collect()
+}
+
+/// The line of an error that says most: what the command itself reported, if
+/// that is why the run failed.
+fn reason(error: &str) -> &str {
+    let (problem, output) = error.split_once('\n').unwrap_or((error, ""));
+    let mut lines = output.lines().filter(|line| !line.trim().is_empty());
+    let named =
+        |line: &&str| !line.starts_with([' ', '\t']) && line.to_ascii_lowercase().contains("error");
+    match problem.starts_with("exit status") {
+        true => lines
+            .clone()
+            .find(named)
+            .or(lines.next_back())
+            .unwrap_or(problem),
+        false => problem,
     }
-    let without: Vec<u64> = groups.iter().map(|g| all & !g).collect();
-    runner.fill(&without);
-    if without.iter().any(|set| !runner.works(*set)) {
-        groups = vec![all];
-    }
-    groups.sort_by_key(|g| g.trailing_zeros());
-    let members = |g: &u64| (0..count).filter(|i| g >> i & 1 == 1).collect();
-    groups.iter().map(members).collect()
 }
 
 /// The changes at `key`, each with its old and new value.
@@ -270,9 +449,14 @@ fn cause(enough: Vec<usize>, needed: Vec<usize>) -> Cause {
 }
 
 /// The columns in `these` that are missing from `others`.
-fn missing(these: &[String], others: &[String]) -> Vec<String> {
-    let lone = these.iter().filter(|c| !others.contains(c));
-    lone.cloned().collect()
+fn missing<'a>(these: &'a [String], others: &[String]) -> Vec<&'a String> {
+    these.iter().filter(|c| !others.contains(c)).collect()
+}
+
+/// Whether an output is known to have a column, or known not to have it.
+fn has_column(output: &Option<Table>, name: &String, wanted: bool) -> bool {
+    let columns = output.as_ref().and_then(|t| t.columns.as_ref());
+    columns.is_some_and(|columns| columns.contains(name) == wanted)
 }
 
 /// Runs the script as often as needed and explains every change.
@@ -280,16 +464,32 @@ fn missing(these: &[String], others: &[String]) -> Vec<String> {
 /// The old and the new version run first and once more at the very end. A
 /// column that follows the clock then differs between the two runs whenever it
 /// could have differed anywhere in between.
-pub fn analyze(mut runner: Runner) -> Result<Analysis, String> {
+pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> {
     let all = runner.all();
     if all == 0 {
         return Ok(Analysis::default());
+    }
+    let count = all.count_ones() as usize;
+    if 2 * count + 4 > max_runs {
+        let least = 2 * count + 4;
+        let message = format!("{count} edits need at least {least} runs, but --max-runs is ");
+        return Err(message + &max_runs.to_string());
     }
     let failed = |name, e| format!("the {name} version does not run: {e}");
     runner.fill(&[0, all]);
     let old = runner.table(0).map_err(|e| failed("old", e))?;
     let new = runner.table(all).map_err(|e| failed("new", e))?;
-    let groups = group(&mut runner);
+    let mut grouping = Grouping {
+        runner: &mut runner,
+        groups: (0..count).map(|i| 1 << i).collect(),
+        max_runs,
+        failures: Vec::new(),
+    };
+    let capped = grouping.search().is_none();
+    if capped {
+        grouping.give_up();
+    }
+    let (groups, failures) = (grouping.groups, grouping.failures);
     let again = runner.again(&[0, all]).into_iter().zip(["old", "new"]);
     let again = again.map(|(table, name)| {
         table.map_err(|e| format!("the {name} version ran once, then failed: {e}"))
@@ -330,21 +530,43 @@ pub fn analyze(mut runner: Runner) -> Result<Analysis, String> {
         }
     }
 
+    let one_sided = missing(&old_columns, &new_columns).into_iter();
+    let one_sided = one_sided.map(|name| (name, false));
+    let one_sided = one_sided.chain(
+        missing(&new_columns, &old_columns)
+            .into_iter()
+            .map(|name| (name, true)),
+    );
+    let mut one_sided: Vec<(&String, bool, Vec<usize>, Vec<usize>)> = one_sided
+        .map(|(name, added)| (name, added, Vec::new(), Vec::new()))
+        .collect();
+
+    let ends = keys([&old, &new]);
+    let ignored =
+        |key: &Key| unstable.keys.contains(key) || !unstable.keys.is_empty() && !ends.contains(key);
     let mut no_effect = Vec::new();
     let mut masked = Vec::new();
     for (g, group) in groups.iter().enumerate() {
-        let alone = runner.table(bits(group)).ok();
-        let without = runner.table(all & !bits(group)).ok();
+        let alone = runner.table(*group).ok();
+        let without = runner.table(all & !group).ok();
         let same =
             |t: &Option<Table>, end: &Table| t.as_ref().is_some_and(|t| unstable.same(t, end));
         if same(&alone, &old) && same(&without, &new) {
             no_effect.push(g);
         }
+        for (name, added, enough, needed) in &mut one_sided {
+            if has_column(&alone, name, *added) {
+                enough.push(g);
+            }
+            if !has_column(&without, name, *added) {
+                needed.push(g);
+            }
+        }
         let tables: Vec<&Table> = alone.iter().chain(&without).collect();
         let views: Vec<View> = tables.iter().map(|t| t.view(&compared)).collect();
         let hidden = keys(tables.iter().copied().chain([&new]))
             .into_iter()
-            .filter(|key| !changed.contains(*key) && !unstable.keys.contains(*key))
+            .filter(|key| !changed.contains(*key) && !ignored(key))
             .filter(|key| views.iter().any(|view| !view.same(&new_view, key)));
         masked.extend(sorted(hidden).into_iter().map(|key| (g, key)));
         let alone = alone.as_ref().map(|t| t.view(&compared));
@@ -359,21 +581,41 @@ pub fn analyze(mut runner: Runner) -> Result<Analysis, String> {
         }
     }
 
-    let explained = changes.into_iter().map(|unit| Change {
-        key: unit.key,
-        kind: unit.kind,
-        old: unit.old,
-        new: unit.new,
-        cause: cause(unit.enough, unit.needed),
-    });
+    let columns: Vec<Column> = one_sided
+        .into_iter()
+        .map(|(name, added, enough, needed)| Column {
+            name: name.clone(),
+            added,
+            cause: cause(enough, needed),
+        })
+        .collect();
+    let changes: Vec<Change> = changes
+        .into_iter()
+        .map(|unit| Change {
+            key: unit.key,
+            kind: unit.kind,
+            old: unit.old,
+            new: unit.new,
+            cause: cause(unit.enough, unit.needed),
+        })
+        .collect();
+    let causes = changes
+        .iter()
+        .map(|c| &c.cause)
+        .chain(columns.iter().map(|c| &c.cause));
+    let mut shown: HashSet<usize> = causes.flat_map(Cause::groups).collect();
+    shown.extend(&no_effect);
+    shown.extend(masked.iter().map(|m| m.0));
     Ok(Analysis {
-        changes: explained.collect(),
-        only_old: missing(&old_columns, &new_columns),
-        only_new: missing(&new_columns, &old_columns),
+        overridden: (0..groups.len()).filter(|g| !shown.contains(g)).collect(),
+        changes,
+        columns,
         shared_columns: compared,
-        groups,
+        groups: groups.into_iter().map(members).collect(),
         no_effect,
         masked,
+        failures,
+        capped,
         unstable_columns: unstable.columns.iter().cloned().collect(),
         unstable_keys: sorted(&unstable.keys),
         runs: runner.runs,

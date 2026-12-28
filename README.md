@@ -68,7 +68,7 @@ needs all of: #3 and #4 (1 key)
     +   and amount >= 0;
   id=5  added (1 row)
 
-no effect on these rows (row order is not compared)
+no effect on the compared rows and columns, applied alone or left out (row order is not compared)
   #1 new.sql:2
     -        upper(customer) as customer,
     +        trim(upper(customer)) as customer,
@@ -103,6 +103,7 @@ that imports a module next to it needs `PYTHONPATH=. python3 {file}`.
 | `--run CMD` | Shell command that prints CSV with a header line. |
 | `--json` | The full report as JSON. |
 | `--timeout 60` | Seconds allowed for each run. |
+| `--max-runs 300` | Most runs of the command. |
 
 Exit code: 0 no change, 1 changed, 2 error, like `diff`.
 
@@ -111,18 +112,20 @@ Exit code: 0 no change, 1 changed, 2 error, like `diff`.
 | It says | It means |
 |---|---|
 | because of #1 | This edit alone makes the change, and without it the change is gone. |
-| needs all of: #1 and #2 | Take either one out and the change is gone. |
+| needs all of: #1 and #2 | None of them is enough alone. Take any one out and the change is gone. |
 | any one is enough: #1 or #2 | Each makes the change alone, so undoing one of them does not undo it. |
-| mixed | None of the above. The report lists which edits are enough alone and which are needed. |
-| #1+#3 | These edits do not run without each other, so they count as one. |
-| no effect on these rows | The edit changes nothing, alone or with the others. |
+| mixed | None of the above. The report says which edits are enough alone and which are needed. |
+| #1+#3 | One of these edits does not run without the other, so they count as one. |
+| no effect | The output is the same with this edit alone as with none, and the same without it as with all. |
 | masked | The key ends up unchanged, but only because one edit cancels another. |
+| overridden | The edit does something alone or when left out, but no reported change needs it. |
+| trial runs that failed | Which combinations did not run, and the first error of each. |
 
 ## Cost and limits
 
-- N edits take 2N + 4 runs, a few more when edits depend on each other. Use a
-  sample or a development database if runs are slow or cost money. At most 64
-  edits.
+- N edits take 2N + 4 runs, and more when edits depend on each other, up to
+  `--max-runs`. Use a sample or a development database if runs are slow or cost
+  money. At most 64 edits.
 - 100,000 changed rows of 5 columns with 4 edits took 3 seconds and 210 MB on
   an M2 Pro. The 12 runs of the query were 0.7 seconds of that.
 - Your command really runs. Use read-only queries.
@@ -130,14 +133,22 @@ Exit code: 0 no change, 1 changed, 2 error, like `diff`.
   needs, say, any two out of three edits is reported as mixed.
 - "No effect" is about the data you ran on, not about the logic. Row order is
   not compared.
+- Edits that do not run alone are grouped by trial. With 6 or more edits, some
+  of which need others, a group can be smaller than the real set of dependent
+  edits. Such a group still runs alone and can be left out; the report just
+  does not tell the whole relation.
 - The old and the new version run twice, first and last. Columns and keys that
   differ between the two runs, such as `random()` or a load time, are left out
-  and listed. A tie in `order by ... limit` may slip through.
+  and listed. One such cell is enough to leave out its column. A tie in
+  `order by ... limit` may slip through.
+- When several rows share a key, they are compared as whole rows.
+- In a pipe the shell only reports the last command. If the first one fails,
+  as in `sqlite3 ... | cat`, that looks like an output without rows.
 - CSV cannot tell NULL from an empty string.
 
 ## Development
 
-`cargo test` runs the tests. `python3 tests/mutants.py` breaks the source in 12
+`cargo test` runs the tests. `python3 tests/mutants.py` breaks the source in 13
 ways and checks that the tests notice each one.
 
 ## License

@@ -19,14 +19,52 @@ pub struct Table {
     rows: HashMap<Key, Vec<usize>>,
 }
 
+/// Checks that every quote is closed, and writes blank lines of a one-column
+/// output as `""`, because the CSV reader skips them although they are rows.
+fn prepare(text: Vec<u8>) -> Result<Vec<u8>, String> {
+    let (mut quoted, mut header, mut columns) = (false, true, 1);
+    let mut before = b'\n';
+    let mut blank = Vec::new();
+    for (i, byte) in text.iter().enumerate() {
+        match byte {
+            b'"' if quoted => quoted = false,
+            _ if quoted => continue,
+            b'\r' => continue,
+            b'"' if b"\n,\"".contains(&before) => quoted = true,
+            b',' if header => columns += 1,
+            b'\n' if before != b'\n' => header = false,
+            b'\n' if !header => blank.push(i),
+            _ => {}
+        }
+        before = *byte;
+    }
+    if quoted {
+        return Err("the output is not usable CSV: a quote is never closed".to_owned());
+    }
+    if columns > 1 || blank.is_empty() {
+        return Ok(text);
+    }
+    let mut filled = Vec::with_capacity(text.len() + 2 * blank.len());
+    let mut done = 0;
+    for i in blank {
+        filled.extend_from_slice(&text[done..i]);
+        filled.extend_from_slice(b"\"\"");
+        done = i;
+    }
+    filled.extend_from_slice(&text[done..]);
+    Ok(filled)
+}
+
 impl Table {
     /// Reads CSV with a header line. An empty file is a table without rows.
     pub fn read(path: &Path, key: &[String]) -> Result<Table, String> {
         let bad = |e: csv::Error| format!("the output is not usable CSV: {e}");
-        let mut reader = csv::Reader::from_path(path).map_err(bad)?;
-        if reader.get_ref().metadata().is_ok_and(|m| m.len() == 0) {
+        let text = std::fs::read(path).map_err(|e| format!("cannot read the output: {e}"))?;
+        if text.is_empty() {
             return Ok(Table::default());
         }
+        let text = prepare(text)?;
+        let mut reader = csv::Reader::from_reader(text.as_slice());
         let columns: Vec<String> = reader
             .headers()
             .map_err(bad)?
