@@ -323,6 +323,18 @@ fn a_name_that_changed_only_in_case_is_not_listed_twice() {
 }
 
 #[test]
+fn a_file_name_cannot_pass_for_a_line_of_the_report() {
+    let dir = repository(&[("q.csv", "id\n")]);
+    write(dir.path(), "z\n  id=7  removed", "x\n");
+    let out = hunkblame(dir.path(), "cat q.csv", &["--git", "HEAD"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.ends_with("\n  #1 z\\n  id=7  removed (new file)\n    + x\n"),
+        "{text}"
+    );
+}
+
+#[test]
 fn odd_file_names() {
     let (stg, fct) = (
         "mo dèls/1 \"é\" it's $x.sql",

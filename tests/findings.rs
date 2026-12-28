@@ -595,3 +595,14 @@ fn values_that_look_alike_are_written_out() {
         );
     }
 }
+
+/// The output of every run is kept there until the report is done.
+#[test]
+fn other_users_cannot_read_the_temporary_directory() {
+    let run = "echo id,v; echo 1,$(ls -ld \"$(dirname \"$(dirname {file})\")\" | cut -c1-10)$(cat {file})";
+    let (text, _, _) = both("a", "b", run);
+    assert!(
+        text.ends_with("\n  id=1  v: drwx------a -> drwx------b\n"),
+        "{text}"
+    );
+}

@@ -12,9 +12,10 @@
 //! A program that moves to a process group of its own is out of reach.
 
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{DirBuilder, File};
 use std::io::{Error, Result, Write};
 use std::os::fd::AsFd;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -122,13 +123,14 @@ impl Guard {
     /// Starts the helper and then creates `dir`, which is therefore never there
     /// without the helper. The helper has its own process group, so that Ctrl-C
     /// misses it. If `dir` exists already, it belongs to somebody else and the
-    /// helper must not remove it.
+    /// helper must not remove it. Only this user can read `dir`, because it holds
+    /// the output of every run.
     fn start(dir: &Path) -> Result<Guard> {
         let mut helper = script(&[dir.as_os_str()])
             .stdin(Stdio::piped())
             .process_group(0)
             .spawn()?;
-        if let Err(e) = std::fs::create_dir(dir) {
+        if let Err(e) = DirBuilder::new().mode(0o700).create(dir) {
             helper.kill()?;
             helper.wait()?;
             return Err(Error::new(e.kind(), format!("{e} at path {dir:?}")));

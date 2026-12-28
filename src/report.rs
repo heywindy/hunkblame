@@ -95,7 +95,8 @@ pub fn location(hunk: &Hunk) -> String {
         true => ("old line", hunk.old_start),
         false => ("line", hunk.new_start),
     };
-    match (hunk.note, hunk.path.as_str()) {
+    let path = visible(&hunk.path);
+    match (hunk.note, path.as_str()) {
         (Some(note), path) => format!("{path} ({note})"),
         (None, "") => format!("{word} {line}"),
         (None, path) if word == "line" => format!("{path}:{line}"),
