@@ -14,6 +14,11 @@ const MAX_LINES: usize = 20;
 /// Most characters printed of a cell.
 const MAX_CELL: usize = 60;
 
+/// The heading over edits that change nothing.
+pub const NO_EFFECT: &str = "no effect on these rows (row order is not compared)";
+/// The heading over keys on which edits cancel out.
+pub const MASKED: &str = "masked: these keys end up unchanged only because edits cancel out";
+
 /// Makes control characters visible, except tabs.
 fn visible(text: &str) -> String {
     let show = |c: char| match c {
@@ -410,15 +415,14 @@ pub fn text(patch: &Patch, a: &Analysis) -> String {
         }
     }
     if !a.no_effect.is_empty() {
-        let _ = writeln!(out, "\nno effect on this data");
+        let _ = writeln!(out, "\n{NO_EFFECT}");
         for number in numbers(a, &a.no_effect) {
             write_hunk(&mut out, patch, number);
         }
     }
     let masked = masked_keys(a);
     if !masked.is_empty() {
-        let title = "masked: these keys end up unchanged only because edits cancel out";
-        let _ = writeln!(out, "\n{title}");
+        let _ = writeln!(out, "\n{MASKED}");
         for (g, keys) in masked {
             let _ = writeln!(out, "  {}  {keys}", group_name(a, g, "#"));
         }

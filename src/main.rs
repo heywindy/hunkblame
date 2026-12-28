@@ -62,9 +62,12 @@ fn hunkblame(args: Args) -> Result<(String, bool), String> {
     if !args.run.contains("{file}") {
         return Err("--run must contain {file}".to_owned());
     }
-    let shown = [&args.new, &args.old].into_iter().find(|p| !is_pipe(p));
     let patch = hunks::Patch::new(vec![hunks::Versions {
-        path: shown.map_or(String::new(), |p| p.display().to_string()),
+        path: if is_pipe(&args.new) {
+            String::new()
+        } else {
+            args.new.display().to_string()
+        },
         old: Some(read(&args.old)?),
         new: Some(read(&args.new)?),
     }])?;
