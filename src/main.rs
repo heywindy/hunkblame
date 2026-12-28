@@ -49,8 +49,8 @@ struct Args {
     /// Seconds allowed for each run
     #[arg(long, default_value_t = 60)]
     timeout: u64,
-    /// Most runs of the command. N edits take 2N + 4, and more when some of them
-    /// do not run without others
+    /// Most runs of the command. N edits usually take 2N + 4, and more when some
+    /// of them do not run without others
     #[arg(long, default_value_t = 300)]
     max_runs: usize,
 }

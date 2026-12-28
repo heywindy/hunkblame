@@ -19,29 +19,52 @@ pub struct Table {
     rows: HashMap<Key, Vec<usize>>,
 }
 
+/// Where the check of a CSV text is.
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    /// At the start of a cell. Only here does a quote open a quoted cell.
+    Start,
+    /// In a cell without quotes, or after the closing quote of one with quotes.
+    Plain,
+    Quoted,
+    /// After a quote in a quoted cell: a second one stands for a quote sign,
+    /// anything else means that the first one closed the cell.
+    Quote,
+}
+
 /// Checks that every quote is closed, and writes blank lines of a one-column
 /// output as `""`, because the CSV reader skips them although they are rows.
 fn prepare(text: Vec<u8>) -> Result<Vec<u8>, String> {
-    let (mut quoted, mut header, mut columns) = (false, true, 1);
-    let mut before = b'\n';
+    let (mut at, mut header, mut one_column, mut empty) = (At::Start, true, true, true);
     let mut blank = Vec::new();
     for (i, byte) in text.iter().enumerate() {
-        match byte {
-            b'"' if quoted => quoted = false,
-            _ if quoted => continue,
-            b'\r' => continue,
-            b'"' if b"\n,\"".contains(&before) => quoted = true,
-            b',' if header => columns += 1,
-            b'\n' if before != b'\n' => header = false,
-            b'\n' if !header => blank.push(i),
-            _ => {}
-        }
-        before = *byte;
+        at = match (at, byte) {
+            (At::Quoted, b'"') => At::Quote,
+            (At::Quoted, _) => At::Quoted,
+            (At::Start | At::Quote, b'"') => At::Quoted,
+            (_, b',') => {
+                one_column &= !header;
+                At::Start
+            }
+            (_, b'\n') if empty => {
+                if !header {
+                    blank.push(i);
+                }
+                At::Start
+            }
+            (_, b'\n') => {
+                header = false;
+                At::Start
+            }
+            (_, b'\r') => at,
+            _ => At::Plain,
+        };
+        empty = matches!(byte, b'\n') && at == At::Start || empty && *byte == b'\r';
     }
-    if quoted {
+    if at == At::Quoted {
         return Err("the output is not usable CSV: a quote is never closed".to_owned());
     }
-    if columns > 1 || blank.is_empty() {
+    if !one_column || blank.is_empty() {
         return Ok(text);
     }
     let mut filled = Vec::with_capacity(text.len() + 2 * blank.len());
@@ -170,5 +193,52 @@ impl<'a> View<'a> {
     /// Whether both hold the same rows at this key.
     pub fn same(&self, other: &View, key: &Key) -> bool {
         self.count(key) == other.count(key) && self.rows(key) == other.rows(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows of a CSV text whose key is its first column, or the error.
+    fn rows(text: &str) -> Result<Vec<Vec<String>>, String> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), text).unwrap();
+        let name = text.trim_start().split([',', '\r', '\n']).next().unwrap();
+        let table = Table::read(file.path(), &[name.to_owned()])?;
+        let columns = table.columns.as_ref().unwrap().len();
+        let count = table.ends.len() / columns;
+        let row = |row| {
+            (0..columns)
+                .map(|c| table.cell(row, c).to_owned())
+                .collect()
+        };
+        Ok((0..count).map(row).collect())
+    }
+
+    #[test]
+    fn quotes_open_a_cell_only_at_its_start() {
+        assert_eq!(rows("id,v\n1,5\"\"\n").unwrap(), [["1", "5\"\""]]);
+        assert_eq!(rows("id,v\n1,5\" wide\n").unwrap(), [["1", "5\" wide"]]);
+        assert_eq!(rows("id,v\n1,\"a\"\"b\"\n").unwrap(), [["1", "a\"b"]]);
+        assert_eq!(rows("id,v\n1,\"\"\"\"\n").unwrap(), [["1", "\""]]);
+        assert_eq!(rows("id,v\n1,\"\"\n").unwrap(), [["1", ""]]);
+        assert_eq!(rows("id,v\n1,\"a\nb\"\n").unwrap(), [["1", "a\nb"]]);
+        for open in ["1,\"", "1,\"\"\"", "1,\"a\"\"", "\"1,2"] {
+            let error = rows(&format!("id,v\n{open}\n")).unwrap_err();
+            assert!(error.contains("a quote is never closed"), "{open}: {error}");
+        }
+    }
+
+    #[test]
+    fn blank_lines_are_rows_of_a_one_column_output_only() {
+        assert_eq!(
+            rows("id\na\"\"\n\nb\"\n").unwrap(),
+            [["a\"\""], [""], ["b\""]]
+        );
+        assert_eq!(rows("\nid\n\n\n").unwrap(), [[""], [""]]);
+        assert_eq!(rows("id\r\n\r\na\r\n").unwrap(), [[""], ["a"]]);
+        assert_eq!(rows("id\n\"a\n\nb\"\n").unwrap(), [["a\n\nb"]]);
+        assert_eq!(rows("id,v\n1,2\n\n").unwrap(), [["1", "2"]]);
     }
 }

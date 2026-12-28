@@ -159,6 +159,17 @@ fn a_blank_line_is_a_row_of_a_one_column_output() {
 }
 
 #[test]
+fn quote_signs_in_a_plain_cell_do_not_hide_a_row() {
+    let dir = workspace("id\na\"\"\n\nb\"\n", "id\na\"\"\n\n\nb\"\n");
+    let text = stdout(hunkblame(dir.path(), "cat {file}", &[]));
+    assert!(text.contains("\n  id=\"\"  1 row -> 2 rows\n"), "{text}");
+    let old = "id,v\n1,5\"\"\n";
+    let dir = workspace(old, &format!("{old}2,7\n"));
+    let text = stdout(hunkblame(dir.path(), "cat {file}", &[]));
+    assert!(text.contains("\n  id=2  added (1 row)\n"), "{text}");
+}
+
+#[test]
 fn a_quote_that_is_never_closed_is_an_error() {
     let old = "id,v\n1,a\n2,b\n3,c\n";
     let dir = workspace(old, &old.replace("2,b", "2,\"b"));
@@ -313,7 +324,7 @@ fn the_run_limit_is_kept() {
     ]);
     let dir = workspace(&old, &new);
     let out = hunkblame(dir.path(), "sh {file}", &["--max-runs", "11"]);
-    fails_with(&out, "4 edits need at least 12 runs, but --max-runs is 11");
+    fails_with(&out, "with 4 edits --max-runs must be at least 12");
     for limit in 12..=18 {
         let json = limited(&old, &new, limit);
         let found = json["groups"] == json!([[1, 3], [2, 4]]);
@@ -367,7 +378,7 @@ fn one_or_two_edits_need_fewer_runs() {
     assert_eq!(limited(&old, &new, 4)["runs"], json!(4));
     let dir = workspace(&old, &new);
     let out = hunkblame(dir.path(), "sh {file}", &["--max-runs", "3"]);
-    fails_with(&out, "1 edit needs at least 4 runs, but --max-runs is 3");
+    fails_with(&out, "with 1 edit --max-runs must be at least 4");
     let (old, new) = failing_for(2, &[]);
     assert_eq!(limited(&old, &new, 6)["runs"], json!(6));
 }

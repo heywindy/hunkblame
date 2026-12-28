@@ -584,13 +584,9 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
     needed.extend([0, all]);
     let least = needed.len() + 2;
     if least > max_runs {
-        let edits = if count == 1 {
-            "edit needs"
-        } else {
-            "edits need"
-        };
+        let edits = if count == 1 { "edit" } else { "edits" };
         return Err(format!(
-            "{count} {edits} at least {least} runs, but --max-runs is {max_runs}"
+            "with {count} {edits} --max-runs must be at least {least}"
         ));
     }
     let failed = |name, e| format!("the {name} version does not run: {e}");

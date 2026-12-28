@@ -174,9 +174,9 @@ Exit code: 0 no change, 1 changed, 2 error, like `diff`.
 
 ## Cost and limits
 
-- N edits take 2N + 4 runs (one edit 4, two edits 6), and more when edits
-  depend on each other, up to `--max-runs`. Use a sample or a development database if runs are slow or cost
-  money. At most 64 edits.
+- N edits usually take 2N + 4 runs (one edit 4, two edits 6). When edits depend
+  on each other it can take more, up to `--max-runs`. Use a sample or a
+  development database if runs are slow or cost money. At most 64 edits.
 - 100,000 changed rows of 5 columns with 4 edits took 3 seconds and 210 MB on
   an M2 Pro. The 12 runs of the query were 0.7 seconds of that.
 - Your command really runs. Use read-only queries.
