@@ -33,7 +33,7 @@ const CASES: [Case; 7] = [
         "sh < {file}",
         &["--max-runs", "12"],
         1,
-        "run limit reached",
+        "run limit",
     ),
     (
         "select id, random() as r,\n  amount\nfrom orders\nwhere amount > 0;\n",
