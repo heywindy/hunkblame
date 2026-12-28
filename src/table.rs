@@ -199,10 +199,8 @@ mod tests {
 
     /// The rows of a CSV text whose key is its first column, or the error.
     fn rows(text: &str) -> Result<Vec<Vec<String>>, String> {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), text).unwrap();
         let name = text.trim_start().split([',', '\r', '\n']).next().unwrap();
-        let table = Table::read(file.path(), &[name.to_owned()])?;
+        let table = Table::parse(text.into(), &[name.to_owned()])?;
         let columns = table.columns.as_ref().unwrap().len();
         let count = table.ends.len() / columns;
         let row = |row| {
