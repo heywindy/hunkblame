@@ -14,9 +14,12 @@ use std::time::Duration;
 
 /// Most bytes of a command's error output that are kept.
 const MAX_ERRORS: u64 = 8192;
-/// How many bytes must still fit on the disk after a run. If they do not, the
-/// output may have been cut off, and not every command notices that.
+/// How many bytes must still fit on the disk after a run that worked. If they
+/// do not, the output may have been cut off without the command noticing.
 const ROOM: usize = 1 << 16;
+/// The same after a run that failed. It may have failed because one large write
+/// did not fit, which leaves more room than small writes do.
+const ROOM_AFTER_FAILURE: usize = 1 << 22;
 
 /// How a version is put in place before a run.
 pub enum Place {
@@ -146,7 +149,9 @@ impl<'a> Runner<'a> {
         let [out, err] = [&output, &errors].map(|path| self.own(File::create(path)));
         let status = self.guard.run(&command, dir, [out?, err?], self.timeout);
         let status = self.own(status)?;
-        self.own(std::fs::write(&room, [0; ROOM]))?;
+        let worked = status.is_some_and(|status| status.success());
+        let bytes = if worked { ROOM } else { ROOM_AFTER_FAILURE };
+        self.own(std::fs::write(&room, vec![0; bytes]))?;
         self.own(std::fs::remove_file(&room))?;
         let problem = match status {
             None => Some(format!("no result after {} s", self.timeout.as_secs())),

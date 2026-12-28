@@ -47,9 +47,12 @@ fn a_temporary_directory_that_disappears() {
 }
 
 /// A limit on the size of files stands in for a disk that is almost full. The
-/// command itself works, because its output is small.
+/// first command works, because its output is small, but a larger one could have
+/// been cut off. The second fails, and the disk may be the reason.
 #[test]
-fn no_room_for_the_output() {
-    let limited = "trap '' XFSZ; ulimit -f 50; \"$@\"";
-    assert_eq!(ends_early(&four_edits(), limited, RUN, "1"), 1);
+fn a_disk_that_is_almost_full() {
+    let limited = |blocks: usize| format!("trap '' XFSZ; ulimit -f {blocks}; \"$@\"");
+    assert_eq!(ends_early(&four_edits(), &limited(50), RUN, "1"), 1);
+    let fails = "cat {file} >&2; exit 1";
+    assert_eq!(ends_early(&four_edits(), &limited(2000), fails, "1"), 1);
 }
