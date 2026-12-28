@@ -57,7 +57,7 @@ const CASES: [Case; 7] = [
         RUN,
         &[],
         2,
-        "the old version does not run",
+        "the old version failed",
     ),
     (
         "select id, amount\nfrom orders\nwhere amount > 0;\n",
@@ -65,7 +65,7 @@ const CASES: [Case; 7] = [
         RUN,
         &[],
         2,
-        "the new version does not run",
+        "the new version failed",
     ),
 ];
 
@@ -221,6 +221,6 @@ fn a_broken_version_is_reported_before_the_rest_runs() {
     let (old, new) = edits(10);
     let dir = workspace(&old, &new.replace("select", "selec"));
     let out = hunkblame(dir.path(), &logged(), &["--jobs", "4"]);
-    fails_with(&out, "the new version does not run");
+    fails_with(&out, "the new version failed");
     assert_eq!(read_log(dir.path()).0.len(), 4);
 }

@@ -2,6 +2,9 @@
 
 use std::collections::HashMap;
 
+/// Most column names that an error lists.
+const MAX_NAMES: usize = 10;
+
 /// The values of the key columns of a row.
 pub type Key = Vec<String>;
 
@@ -77,6 +80,16 @@ fn prepare(text: Vec<u8>) -> Result<Vec<u8>, String> {
     Ok(filled)
 }
 
+/// The first names of a list, and how many more there are.
+fn listed(names: &[String]) -> String {
+    let first = names.iter().take(MAX_NAMES).map(|name| format!("{name:?}"));
+    let first = first.collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(MAX_NAMES) {
+        0 => first,
+        more => format!("{first} and {more} more"),
+    }
+}
+
 impl Table {
     /// Reads CSV with a header line. An empty text is a table without rows.
     pub fn parse(text: Vec<u8>, key: &[String]) -> Result<Table, String> {
@@ -100,7 +113,10 @@ impl Table {
         let mut key_at = Vec::new();
         for name in key {
             let at = columns.iter().position(|c| c == name).ok_or_else(|| {
-                format!("the output has no key column {name:?}, only {columns:?}")
+                format!(
+                    "the output has no column {name:?}, only {}; its first line has to name the columns",
+                    listed(&columns)
+                )
             })?;
             key_at.push(at);
         }
@@ -235,6 +251,22 @@ mod tests {
         assert_eq!(rows("id\r\n\r\na\r\n").unwrap(), [[""], ["a"]]);
         assert_eq!(rows("id\n\"a\n\nb\"\n").unwrap(), [["a\n\nb"]]);
         assert_eq!(rows("id,v\n1,2\n\n").unwrap(), [["1", "2"]]);
+    }
+
+    #[test]
+    fn a_missing_key_column_lists_at_most_ten_others() {
+        let error = |header: &str| Table::parse(header.into(), &["order_id".to_owned()]).err();
+        assert_eq!(
+            error("id,customer,total\n").unwrap(),
+            "the output has no column \"order_id\", only \"id\", \"customer\", \"total\"; \
+             its first line has to name the columns"
+        );
+        let header: Vec<String> = (0..200).map(|i| format!("c{i}")).collect();
+        let error = error(&(header.join(",") + "\n")).unwrap();
+        assert!(
+            error.contains("\"c8\", \"c9\" and 190 more; its"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -154,7 +154,10 @@ impl<'a> Runner<'a> {
         self.own(std::fs::write(&room, vec![0; bytes]))?;
         self.own(std::fs::remove_file(&room))?;
         let problem = match status {
-            None => Some(format!("no result after {} s", self.timeout.as_secs())),
+            None => Some(format!(
+                "no result after {} s; --timeout sets the limit",
+                self.timeout.as_secs()
+            )),
             Some(status) if !status.success() => Some(status.to_string()),
             Some(_) => self.read(&output).err(),
         };

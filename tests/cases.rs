@@ -370,7 +370,7 @@ fn new_column_is_reported_and_is_not_no_effect() {
 fn broken_new_version_exits_2_with_its_stderr() {
     let dir = workspace(CASE_1_OLD, &CASE_1_OLD.replace("orders", "nowhere"));
     let out = hunkblame(dir.path(), RUN, &[]);
-    fails_with(&out, "the new version does not run");
+    fails_with(&out, "the new version failed");
     fails_with(&out, "no such table: nowhere");
 }
 
@@ -389,14 +389,17 @@ fn missing_key_column_exits_2() {
         CASE_1_OLD,
         &CASE_1_OLD.replace("select id,", "select id as k,"),
     );
-    fails_with(&hunkblame(dir.path(), RUN, &[]), "no key column \"id\"");
+    fails_with(&hunkblame(dir.path(), RUN, &[]), "no column \"id\"");
 }
 
 #[test]
 fn more_than_64_edits_exit_2() {
     let old: String = (0..65).map(|i| format!("a{i}\n")).collect();
     let dir = workspace(&old, &old.replace('a', "b"));
-    fails_with(&hunkblame(dir.path(), RUN, &[]), "65 edits found");
+    fails_with(
+        &hunkblame(dir.path(), RUN, &[]),
+        "65 edits found, at most 64 allowed; compare in two steps",
+    );
     let old: String = (0..64).map(|i| format!("a{i}\n")).collect();
     let dir = workspace(&old, &old.replace('a', "b"));
     let out = hunkblame(dir.path(), "cat {file} >/dev/null", &["--json"]);

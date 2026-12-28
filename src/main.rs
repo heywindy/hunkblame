@@ -110,7 +110,8 @@ fn from_files(args: &Args) -> Result<(hunks::Patch, run::Place), String> {
         },
         old: Some(read(old)?),
         new: Some(read(new)?),
-    }])?;
+    }])
+    .map_err(|e| format!("{e}; compare in two steps, with a version in between"))?;
     let name = script_name(old, new);
     Ok((patch, run::Place::File { name }))
 }

@@ -32,7 +32,7 @@ fn ends_early(dir: &TempDir, script: &str, run: &str, jobs: &str) -> usize {
         "hunkblame: cannot run the command with temporary files in ",
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("does not run"), "{stderr}");
+    assert!(!stderr.contains("version failed"), "{stderr}");
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
     let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
     log.lines().count()

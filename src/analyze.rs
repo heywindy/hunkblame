@@ -596,7 +596,7 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
             "with {count} {edits} --max-runs must be at least {least}"
         ));
     }
-    let failed = |name, e| format!("the {name} version does not run: {e}");
+    let failed = |name, e| format!("the {name} version failed: {e}");
     runner.fill(&[0, all]);
     runner.check()?;
     let old = runner.table(0).map_err(|e| failed("old", e))?;

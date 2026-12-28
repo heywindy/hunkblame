@@ -629,7 +629,7 @@ fn wrong_calls_say_what_to_do() {
     fails(
         &["--git", "HEAD~1", "models"],
         "false",
-        "version does not run",
+        "the old version failed",
     );
 }
 

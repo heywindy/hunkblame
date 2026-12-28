@@ -255,7 +255,10 @@ fn commands_can_cancel_a_query() {
     }
     let place = Place::new();
     let out = place.finish(CAREFUL, &["--jobs", "2", "--timeout", "1"]);
-    fails_with(&out, "the old version does not run: no result after 1 s");
+    fails_with(
+        &out,
+        "the old version failed: no result after 1 s; --timeout",
+    );
     assert_eq!(place.lines("cancelled").len(), 2);
 }
 
@@ -263,7 +266,10 @@ fn commands_can_cancel_a_query() {
 fn a_timeout_stops_several_jobs() {
     let place = Place::new();
     let out = place.finish(HANG, &["--jobs", "2", "--timeout", "1"]);
-    fails_with(&out, "the old version does not run: no result after 1 s");
+    fails_with(
+        &out,
+        "the old version failed: no result after 1 s; --timeout",
+    );
     assert_eq!(place.lines("pids").len(), 6);
     eventually("the commands are gone", || !place.alive());
 }
