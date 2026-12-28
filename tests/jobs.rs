@@ -132,6 +132,24 @@ fn a_version_that_takes_too_long_changes_nothing_else() {
 }
 
 #[test]
+fn runs_that_take_too_long_are_stopped_side_by_side() {
+    let (old, new) = edits(8);
+    let dir = workspace(&old, &new);
+    let run = format!(
+        "if [ $(grep -c ' 2 as' {{file}}) = 1 ]; then
+          trap '' INT
+          (sleep 5; touch survived) &
+          sleep 300
+        fi
+        {RUN}"
+    );
+    let out = hunkblame(dir.path(), &run, &["--timeout", "1", "--jobs", "8"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("no result after 1 s"), "{out:?}");
+    assert!(!dir.path().join("survived").exists());
+}
+
+#[test]
 fn a_run_that_ends_late_keeps_its_place() {
     let (old, new) = edits(6);
     let dir = workspace(&old, &new);

@@ -11,6 +11,7 @@
 //!
 //! A program that moves to a process group of its own is out of reach.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Error, Result, Write};
 use std::os::fd::AsFd;
@@ -22,11 +23,15 @@ use std::time::{Duration, Instant};
 /// The helper. Its argument is the directory to remove.
 ///
 /// Every line it reads has a word and the number of a group. `run` puts the
-/// group on the list. `stop` interrupts it, as Ctrl-C would, so that a database
-/// client can cancel its query, and kills what is still there a second later.
-/// `end` says that the command has ended: what it left is killed at once and
-/// the group leaves the list. That is long before the system has gone through
-/// all other numbers and gives this one to a new process.
+/// group on the list. `end` says that the command has ended: the group leaves
+/// the list and what the command left is killed at once. That is long before
+/// the system has gone through all other numbers and gives this one to a new
+/// process.
+///
+/// `finish` stops groups that still work: it interrupts them, as Ctrl-C would,
+/// so that a database client can cancel its query, and kills what is still
+/// there a second later. With that word and the number of a group as arguments
+/// the script does only this, for a run that takes too long.
 ///
 /// `send` repeats a signal until the groups are gone, because a process that is
 /// being forked at that moment can be missed. If nothing is left, as after most
@@ -34,8 +39,6 @@ use std::time::{Duration, Instant};
 /// or `pkill` may send to it. A killed process may still finish a write, so
 /// removing the directory is tried again too.
 const HELPER: &str = r#"
-trap '' HUP INT QUIT TERM
-list=
 send() {
   name=$1
   shift
@@ -51,15 +54,18 @@ finish() {
   send 0 "$@"
   send 9 "$@"
 }
+if [ "$1" = finish ]; then
+  finish "$2"
+  exit
+fi
+trap '' HUP INT QUIT TERM
+list=
 while read -r word group; do
+  others=
+  for g in $list; do [ "$g" = "$group" ] || others="$others $g"; done
   case $word in
-    run) list="$list $group" ;;
-    stop) finish "$group" ;;
-    end)
-      send 9 "$group"
-      others=
-      for g in $list; do [ "$g" = "$group" ] || others="$others $g"; done
-      list=$others ;;
+    run) list="$others $group" ;;
+    end) list=$others; send 9 "$group" ;;
   esac
 done
 finish $list
@@ -96,6 +102,15 @@ fn wait(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>> {
     }
 }
 
+/// A call of the helper script that reads and prints nothing.
+fn script(args: &[&OsStr]) -> Command {
+    let mut sh = Command::new("sh");
+    sh.args(["-c", HELPER, "hunkblame-helper"]).args(args);
+    sh.stdin(Stdio::null());
+    sh.stdout(Stdio::null()).stderr(Stdio::null());
+    sh
+}
+
 impl Guard {
     /// Creates a directory with a new name.
     pub fn new() -> Result<Guard> {
@@ -109,12 +124,8 @@ impl Guard {
     /// misses it. If `dir` exists already, it belongs to somebody else and the
     /// helper must not remove it.
     fn start(dir: &Path) -> Result<Guard> {
-        let mut helper = Command::new("sh")
-            .args(["-c", HELPER, "hunkblame-helper"])
-            .arg(dir)
+        let mut helper = script(&[dir.as_os_str()])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .process_group(0)
             .spawn()?;
         if let Err(e) = std::fs::create_dir(dir) {
@@ -132,22 +143,19 @@ impl Guard {
         pipe.ok_or_else(|| Error::other("the helper process is gone"))
     }
 
-    /// Sends the helper a word about the group that `child` leads.
-    fn tell(&self, word: &str, child: &Child) -> Result<()> {
-        let line = format!("{word} {}\n", child.id());
-        let gone = |e| Error::other(format!("the helper process is gone: {e}"));
-        self.pipe()?.write_all(line.as_bytes()).map_err(gone)
-    }
-
-    /// Waits for `child`, stops it after `timeout` and clears its group.
+    /// Waits for `child`, stops its whole group after `timeout`, and has the
+    /// helper take the group off its list.
     fn watch(&self, child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>> {
+        let group = child.id().to_string();
         let status = wait(child, timeout)?;
         if status.is_none() {
-            self.tell("stop", child)?;
+            let mut stop = script(&["finish".as_ref(), group.as_ref()]).spawn()?;
             child.wait()?;
+            stop.wait()?;
         }
-        self.tell("end", child)?;
-        Ok(status)
+        let gone = |e| Error::other(format!("the helper process is gone: {e}"));
+        let end = self.pipe()?.write_all(format!("end {group}\n").as_bytes());
+        end.map_err(gone).map(|()| status)
     }
 
     /// Runs `command` with `sh` in `dir`, writing to the files for its output
