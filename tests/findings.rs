@@ -247,10 +247,56 @@ fn key_columns_may_have_a_space_after_the_comma() {
     );
 }
 
-/// Two pairs of edits that only run together. Finding the pairs takes a few
-/// trial runs, which a low limit forbids.
+/// A script that runs unless its edits, all of which are assignments, are on
+/// in one of these combinations.
+fn failing_for(count: usize, sets: &[&[usize]]) -> (String, String) {
+    let names: Vec<String> = (1..=count).map(|i| format!("e{i}")).collect();
+    let lines: Vec<String> = names.iter().map(|name| format!("{name}=0")).collect();
+    let state = names
+        .iter()
+        .map(|name| format!("${name}"))
+        .collect::<String>();
+    let pattern = |set: &&[usize]| -> String {
+        let on = |i: usize| if set.contains(&i) { '1' } else { '0' };
+        (1..=count).map(on).collect()
+    };
+    let bad: Vec<String> = sets
+        .iter()
+        .map(pattern)
+        .chain(["none".to_owned()])
+        .collect();
+    let check = format!(
+        "case {state} in {}) echo bad >&2; exit 3;; esac",
+        bad.join("|")
+    );
+    let rows = names.iter().map(|name| format!("echo {name},${name}"));
+    let rows = rows.collect::<Vec<_>>().join("; ");
+    let last = format!("{check}; echo run >> log; echo id,v; {rows}");
+    let mut all: Vec<&str> = lines.iter().map(String::as_str).collect();
+    all.push(&last);
+    let old = spaced(&all);
+    let new = old.replace("=0\n", "=1\n");
+    (old, new)
+}
+
+/// Runs a script with a limit and checks what holds for every limit. Returns
+/// the report.
+fn limited(old: &str, new: &str, limit: usize) -> Value {
+    let dir = workspace(old, new);
+    let run = "echo >> count; sh {file}";
+    let limit_text = limit.to_string();
+    let out = hunkblame(dir.path(), run, &["--json", "--max-runs", &limit_text]);
+    let json: Value = serde_json::from_str(&stdout(out)).unwrap();
+    let count = std::fs::read_to_string(dir.path().join("count")).unwrap();
+    assert_eq!(json["runs"], json!(count.lines().count()));
+    assert!(count.lines().count() <= limit, "{limit}: {json}");
+    json
+}
+
+/// Two pairs of edits that only run together, with every limit from the lowest
+/// possible one: the pairs are found, or the report says that it stopped.
 #[test]
-fn the_run_limit_is_kept_and_reported() {
+fn the_run_limit_is_kept() {
     let old = spaced(&[
         "a=1",
         "b=1",
@@ -266,22 +312,129 @@ fn the_run_limit_is_kept_and_reported() {
         "echo id,v,w; echo 1,$v,$w",
     ]);
     let dir = workspace(&old, &new);
-    let with = |limit: &str| hunkblame(dir.path(), "sh {file}", &["--json", "--max-runs", limit]);
-    fails_with(
-        &with("11"),
-        "4 edits need at least 12 runs, but --max-runs is 11",
-    );
-    for limit in 12..=20 {
-        let out = stdout(with(&limit.to_string()));
-        let json: Value = serde_json::from_str(&out).unwrap();
-        assert!(json["runs"].as_u64().unwrap() <= limit, "{limit}: {out}");
-        assert_eq!(json["capped"], json!(limit < 15), "{limit}: {out}");
-        if limit >= 15 {
-            assert_eq!(json["groups"], json!([[1, 3], [2, 4]]), "{limit}");
-            assert_eq!(json["runs"], json!(12), "{limit}");
-        }
+    let out = hunkblame(dir.path(), "sh {file}", &["--max-runs", "11"]);
+    fails_with(&out, "4 edits need at least 12 runs, but --max-runs is 11");
+    for limit in 12..=18 {
+        let json = limited(&old, &new, limit);
+        let found = json["groups"] == json!([[1, 3], [2, 4]]);
+        assert!(found || json["capped"] == json!(true), "{limit}: {json}");
+        assert!(found || limit < 16, "{limit}: {json}");
     }
+}
+
+/// Nothing fails alone, but #2 and #4 cannot be left out. With enough runs each
+/// joins the nearest edit that can be left out together with it: #2 joins #1,
+/// and #4 joins #3. With the lowest limit there is no run left to find that out.
+#[test]
+fn the_run_limit_is_kept_when_edits_cannot_be_left_out() {
+    let (old, new) = failing_for(4, &[&[1, 2, 3], &[1, 3, 4]]);
+    for limit in 12..=16 {
+        limited(&old, &new, limit);
+    }
+    let json = limited(&old, &new, 12);
+    assert_eq!(json["groups"], json!([[1, 2, 3, 4]]));
+    assert_eq!(json["group_state"], json!(["not minimal"]));
+    assert_eq!(json["capped"], json!(true));
+    let dir = workspace(&old, &new);
     let text = stdout(hunkblame(dir.path(), "sh {file}", &["--max-runs", "12"]));
     let second = text.lines().nth(1).unwrap();
     assert!(second.starts_with("run limit reached: "), "{text}");
+    assert_eq!(limited(&old, &new, 300)["groups"], json!([[1, 2], [3, 4]]));
+}
+
+#[test]
+fn one_or_two_edits_need_fewer_runs() {
+    let (old, new) = failing_for(1, &[]);
+    assert_eq!(limited(&old, &new, 4)["runs"], json!(4));
+    let dir = workspace(&old, &new);
+    let out = hunkblame(dir.path(), "sh {file}", &["--max-runs", "3"]);
+    fails_with(&out, "1 edit needs at least 4 runs, but --max-runs is 3");
+    let (old, new) = failing_for(2, &[]);
+    assert_eq!(limited(&old, &new, 6)["runs"], json!(6));
+}
+
+/// The two edits rename a table. Alone they do not run, so nothing may be said
+/// about one of them alone.
+#[test]
+fn what_is_said_of_a_group_names_the_group() {
+    let old = "with a as (select 1 as id)\nselect id\nfrom a\n;\n";
+    let new = "with b as (select 1 as id)\nselect id\nfrom b\n;\n";
+    let (text, json, code) = both(old, new, RUN);
+    assert_eq!(json["no_effect"], json!([1, 2]));
+    assert!(text.contains("\n  together: #1+#2\n  #1 "), "{text}");
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn a_comment_has_no_effect_even_when_the_keys_are_random() {
+    let old = "select abs(random()) as id\n, 1 as v\n;\n";
+    let new = "select abs(random()) as id\n-- hello\n, 1 as v\n-- world\n;\n";
+    let (_, json, _) = both(old, new, RUN);
+    assert_eq!(json["no_effect"], json!([1, 2]));
+    assert_eq!(json["overridden"], json!([]));
+}
+
+#[test]
+fn a_masked_edit_is_shown_with_its_lines() {
+    let old = "select 1 as id, 5\n+ 0\nas v\n;\n";
+    let new = "select 1 as id, 5\n+ 3\n+ 0\n- 3\nas v\n;\n";
+    let (text, _, _) = both(old, new, RUN);
+    assert!(
+        text.contains("\n  #1  id=1\n  #1 new.sql:2\n    + + 3\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n  #2  id=1\n  #2 new.sql:4\n    + - 3\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn neighbouring_pairs_are_two_groups() {
+    let old = spaced(&[
+        "a=1",
+        "v=${a?}",
+        "b=1",
+        "w=${b?}",
+        "echo id,v,w; echo 1,$v,$w",
+    ]);
+    let new = spaced(&[
+        "c=2",
+        "v=${c?}",
+        "d=2",
+        "w=${d?}",
+        "echo id,v,w; echo 1,$v,$w",
+    ]);
+    let (text, json, _) = both(&old, &new, "sh {file}");
+    assert_eq!(json["groups"], json!([[1, 2], [3, 4]]));
+    assert_eq!(json["group_state"], json!(["minimal", "minimal"]));
+    assert!(text.contains("\nbecause of #1+#2 (1 key)\n"), "{text}");
+}
+
+/// The second edit needs the first or the fourth, and the fourth needs the
+/// second. The search takes the nearest that helps, so the first edit joins
+/// them although it could be left apart.
+#[test]
+fn a_group_that_could_be_split_says_so() {
+    let old = spaced(&[
+        "p=",
+        "x() { v=1; }",
+        "f=1",
+        "true",
+        "x; echo id,v,f; echo 1,$v,$f",
+    ]);
+    let new = spaced(&[
+        "p=5",
+        "c=1; x() { v=${p:-${q?}}; }",
+        "f=2",
+        "q=${c:+5}; : ${q:?}",
+        "x; echo id,v,f; echo 1,$v,$f",
+    ]);
+    let (text, json, _) = both(&old, &new, "sh {file}");
+    assert_eq!(json["groups"], json!([[1, 2, 4], [3]]));
+    assert_eq!(json["group_state"], json!(["not minimal", "minimal"]));
+    assert!(
+        text.contains("\nbecause of #1+#2+#4 (not minimal) (1 key)\n"),
+        "{text}"
+    );
 }

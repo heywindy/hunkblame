@@ -16,7 +16,7 @@ WORKERS = 4
 
 MUTANTS = [
     ("no line pairing", "hunks.rs", "if o.len() == n.len() {", "if o.is_empty() && n.is_empty() {", [2, 3]),
-    ("no grouping of dependent edits", "analyze.rs", "let capped = grouping.search().is_none();", "grouping.finish(); let capped = false;", [4, 7, 8]),
+    ("no grouping of dependent edits", "analyze.rs", "let cut = grouping.search().is_none();", "let cut = grouping.finish().is_none();", [4, 7, 8]),
     ("no search for pairs", "analyze.rs", "self.join_pairs()?;", "", [7]),
     ("unstable columns kept", "analyze.rs", "unstable.columns.extend(found);", "drop(found);", [5]),
     ("enough means differs from old", "analyze.rs", "if alone.as_ref().is_some_and(|view| reached(view, unit)) {",

@@ -116,6 +116,8 @@ Exit code: 0 no change, 1 changed, 2 error, like `diff`.
 | any one is enough: #1 or #2 | Each makes the change alone, so undoing one of them does not undo it. |
 | mixed | None of the above. The report says which edits are enough alone and which are needed. |
 | #1+#3 | One of these edits does not run without the other, so they count as one. |
+| #1+#3 (not minimal) | The group could be split: each part runs alone and can be left out. |
+| #1+#3 (not checked) | The run limit was reached before the group could be checked. |
 | no effect | The output is the same with this edit alone as with none, and the same without it as with all. |
 | masked | The key ends up unchanged, but only because one edit cancels another. |
 | overridden | The edit does something alone or when left out, but no reported change needs it. |
@@ -123,8 +125,8 @@ Exit code: 0 no change, 1 changed, 2 error, like `diff`.
 
 ## Cost and limits
 
-- N edits take 2N + 4 runs, and more when edits depend on each other, up to
-  `--max-runs`. Use a sample or a development database if runs are slow or cost
+- N edits take 2N + 4 runs (one edit 4, two edits 6), and more when edits
+  depend on each other, up to `--max-runs`. Use a sample or a development database if runs are slow or cost
   money. At most 64 edits.
 - 100,000 changed rows of 5 columns with 4 edits took 3 seconds and 210 MB on
   an M2 Pro. The 12 runs of the query were 0.7 seconds of that.
@@ -136,7 +138,10 @@ Exit code: 0 no change, 1 changed, 2 error, like `diff`.
 - Edits that do not run alone are grouped by trial. With 6 or more edits, some
   of which need others, a group can be smaller than the real set of dependent
   edits. Such a group still runs alone and can be left out; the report just
-  does not tell the whole relation.
+  does not tell the whole relation. A group can also be too large. Every single
+  edit in it, and every pair in a group of four, is then tried apart, and the
+  group is marked if that works; other ways to split a group of five or more are
+  not tried.
 - The old and the new version run twice, first and last. Columns and keys that
   differ between the two runs, such as `random()` or a load time, are left out
   and listed. One such cell is enough to leave out its column. A tie in

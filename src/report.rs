@@ -1,11 +1,11 @@
 //! Prints the analysis as text or as JSON.
 
-use crate::analyze::{Analysis, Cause, Change, Column, Failure, Kind, Value};
+use crate::analyze::{Analysis, Cause, Change, Column, Failure, Kind, Size, Value};
 use crate::hunks::{Hunk, Patch};
 use crate::table::Key;
 use serde_json::{json, Map, Value as Json};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::io;
 
@@ -246,6 +246,8 @@ pub fn json(out: &mut impl io::Write, patch: &Patch, a: &Analysis) -> io::Result
     writeln!(out, "{{")?;
     write_list(out, "hunks", hunks.map(|(i, hunk)| json_hunk(i + 1, hunk)))?;
     write_list(out, "groups", groups.map(|g| json!(numbers(a, &[g]))))?;
+    let states = a.sizes.iter().map(|size| json!(size_name(*size)));
+    write_list(out, "group_state", states)?;
     write_list(out, "changes", a.changes.iter().map(|c| json_change(a, c)))?;
     write_list(out, "columns", a.columns.iter().map(|c| json_column(a, c)))?;
     write_list(out, "only_old_columns", names(false))?;
@@ -291,11 +293,24 @@ pub fn summary(patch: &Patch, a: &Analysis) -> String {
     format!("{changes}, {edits}, {}", plural(a.runs, "run"))
 }
 
+/// The word for a group that may be larger than necessary.
+fn size_name(size: Size) -> &'static str {
+    match size {
+        Size::Minimal => "minimal",
+        Size::Splittable => "not minimal",
+        Size::Unchecked => "not checked",
+    }
+}
+
 /// A group as `#2`, or `#1+#3` when its edits only run together. `mark` goes
 /// in front of each number.
 pub fn group_name(a: &Analysis, group: usize, mark: &str) -> String {
     let names = a.groups[group].iter().map(|i| format!("{mark}{}", i + 1));
-    names.collect::<Vec<_>>().join("+")
+    let name = names.collect::<Vec<_>>().join("+");
+    match a.sizes[group] {
+        Size::Minimal => name,
+        size => format!("{name} ({})", size_name(size)),
+    }
 }
 
 /// The heading of a cause.
@@ -458,32 +473,43 @@ fn write_hunk(out: &mut String, patch: &Patch, number: usize) {
     }
 }
 
+/// Writes a heading and the edits of some groups. A group of several edits
+/// gets a line of its own, because what is said holds for all of them together.
+fn write_groups(out: &mut String, patch: &Patch, a: &Analysis, title: &str, groups: &[usize]) {
+    if groups.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n{title}");
+    for group in groups {
+        if a.groups[*group].len() > 1 {
+            let _ = writeln!(out, "  together: {}", group_name(a, *group, "#"));
+        }
+        for number in numbers(a, &[*group]) {
+            write_hunk(out, patch, number);
+        }
+    }
+}
+
 /// What a reader must know before the changes: what was not compared, and
 /// whether the groups are only a guess. Each note has a title and a text.
 pub fn notes(a: &Analysis) -> Vec<(&'static str, String)> {
     let keys: Vec<&Key> = a.unstable_keys.iter().collect();
     let columns: Vec<String> = a.unstable_columns.iter().map(|c| visible(c)).collect();
-    let limit =
-        "all edits that still failed were put in one group; a higher --max-runs may split it";
-    let notes = vec![
-        (
-            "ignored columns, they differ between two runs of the same version",
-            columns.join(", "),
-        ),
-        (
-            "ignored keys, they differ between two runs of the same version",
-            key_list(a, &keys),
-        ),
-        (
-            "run limit reached",
-            if a.capped {
-                limit.to_owned()
-            } else {
-                String::new()
-            },
-        ),
-    ];
-    notes.into_iter().filter(|n| !n.1.is_empty()).collect()
+    let mut notes = Vec::new();
+    if !columns.is_empty() {
+        let title = "ignored columns, they differ between two runs of the same version";
+        notes.push((title, columns.join(", ")));
+    }
+    if !keys.is_empty() {
+        let title = "ignored keys, they differ between two runs of the same version";
+        let others = "; and every key that neither version prints";
+        notes.push((title, key_list(a, &keys) + others));
+    }
+    if a.capped {
+        let text = "the search for edits that only run together was cut short, so groups may be too large or incomplete; allow more with --max-runs";
+        notes.push(("run limit reached", text.to_owned()));
+    }
+    notes
 }
 
 /// The trial runs that failed, as `only #3: ...` or `without #3: ...`.
@@ -522,19 +548,21 @@ pub fn text(patch: &Patch, a: &Analysis) -> String {
     for (title, note) in notes(a) {
         let _ = writeln!(out, "{title}: {note}");
     }
+    let mut shown = BTreeSet::new();
     for section in by_cause(a) {
-        let (shown, keys) = first_keys(&section.changes);
+        let (first, keys) = first_keys(&section.changes);
         let title = heading(a, section.cause, "#");
         let size = section_size(section.columns.len(), keys);
         let _ = writeln!(out, "\n{title} ({size})");
         for number in numbers(a, &section.cause.groups()) {
             write_hunk(&mut out, patch, number);
+            shown.insert(number);
         }
         for column in section.columns {
             let what = if column.added { "added" } else { "removed" };
             let _ = writeln!(out, "  column {}  {what}", visible(&column.name));
         }
-        for change in shown {
+        for change in first {
             let (what, old, new) = change_parts(a, change);
             let key = key_text(a, &change.key);
             let _ = match change.kind {
@@ -548,19 +576,18 @@ pub fn text(patch: &Patch, a: &Analysis) -> String {
             let _ = writeln!(out, "  and {}", plural(keys - MAX_KEYS, "more key"));
         }
     }
-    for (title, groups) in [(NO_EFFECT, &a.no_effect), (OVERRIDDEN, &a.overridden)] {
-        if !groups.is_empty() {
-            let _ = writeln!(out, "\n{title}");
-            for number in numbers(a, groups) {
-                write_hunk(&mut out, patch, number);
-            }
-        }
-    }
+    write_groups(&mut out, patch, a, NO_EFFECT, &a.no_effect);
+    write_groups(&mut out, patch, a, OVERRIDDEN, &a.overridden);
     let masked = masked_keys(a);
     if !masked.is_empty() {
         let _ = writeln!(out, "\n{MASKED}");
-        for (g, keys) in masked {
-            let _ = writeln!(out, "  {}  {keys}", group_name(a, g, "#"));
+    }
+    for (g, keys) in masked {
+        let _ = writeln!(out, "  {}  {keys}", group_name(a, g, "#"));
+        for number in numbers(a, &[g]) {
+            if shown.insert(number) {
+                write_hunk(&mut out, patch, number);
+            }
         }
     }
     let failed = failed_runs(a, "#");

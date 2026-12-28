@@ -51,6 +51,17 @@ pub struct Column {
     pub cause: Cause,
 }
 
+/// Whether a group of edits could be split.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Size {
+    /// A single edit, or no part of the kinds tried can be split off.
+    Minimal,
+    /// A part can be split off: both parts run alone and can be left out.
+    Splittable,
+    /// The run limit did not allow the check.
+    Unchecked,
+}
+
 /// A trial run that failed: some edits applied alone, or left out.
 pub struct Failure {
     pub hunks: Vec<usize>,
@@ -66,6 +77,8 @@ pub struct Analysis {
     pub shared_columns: Vec<String>,
     pub columns: Vec<Column>,
     pub groups: Vec<Vec<usize>>,
+    /// For each group, whether it is as small as it can be.
+    pub sizes: Vec<Size>,
     pub changes: Vec<Change>,
     /// Groups that change nothing when applied alone and when left out.
     pub no_effect: Vec<usize>,
@@ -74,7 +87,8 @@ pub struct Analysis {
     /// Groups that do act on the output, but that nothing above depends on.
     pub overridden: Vec<usize>,
     pub failures: Vec<Failure>,
-    /// Whether the run limit cut the search for groups short.
+    /// Whether the run limit cut the search for groups short, and the check of
+    /// the groups could not make up for it.
     pub capped: bool,
     pub unstable_columns: Vec<String>,
     pub unstable_keys: Vec<Key>,
@@ -184,8 +198,8 @@ impl Unstable {
     }
 
     /// Whether two outputs match in the names of their columns and in their
-    /// rows, leaving out what is unstable in the rows.
-    fn same(&self, a: &Table, b: &Table) -> bool {
+    /// rows, leaving out the unstable columns and the keys that `ignored` names.
+    fn same(&self, a: &Table, b: &Table, ignored: impl Fn(&Key) -> bool) -> bool {
         if let (Some(x), Some(y)) = (&a.columns, &b.columns) {
             if x.iter().collect::<BTreeSet<_>>() != y.iter().collect() {
                 return false;
@@ -194,7 +208,7 @@ impl Unstable {
         let columns = self.stable_columns(a);
         let (x, y) = (a.view(&columns), b.view(&columns));
         let mut keys = keys([a, b]).into_iter();
-        keys.all(|key| self.keys.contains(key) || x.same(&y, key))
+        keys.all(|key| ignored(key) || x.same(&y, key))
     }
 }
 
@@ -202,6 +216,16 @@ impl Unstable {
 fn distance(a: u64, b: u64) -> u32 {
     let near = |d: &u32| (a << d | a >> d) & b != 0;
     (0..64).find(near).unwrap_or(64)
+}
+
+/// Makes one group of all groups that have an edit in `set`.
+fn joined(groups: &[u64], set: u64) -> Vec<u64> {
+    let (touched, mut groups): (Vec<u64>, Vec<u64>) = groups.iter().partition(|g| *g & set != 0);
+    if !touched.is_empty() {
+        groups.push(touched.iter().fold(0, |a, b| a | b));
+    }
+    groups.sort_by_key(|g| g.trailing_zeros());
+    groups
 }
 
 /// The search for edits that only run together.
@@ -224,18 +248,45 @@ impl Grouping<'_, '_> {
 
     /// Makes one group of all groups that have an edit in `set`.
     fn join(&mut self, set: u64) {
-        let (joined, apart): (Vec<u64>, Vec<u64>) = self.groups.iter().partition(|g| *g & set != 0);
-        self.groups = apart;
-        self.groups.push(joined.iter().fold(0, |a, b| a | b));
-        self.groups.sort_by_key(|g| g.trailing_zeros());
+        self.groups = joined(&self.groups, set);
     }
 
     /// Whether a version runs. `None` when trying it would use up the runs that
-    /// are needed later: one per group, and one more of each end.
-    fn attempt(&mut self, set: u64) -> Option<bool> {
+    /// are needed `later`.
+    fn attempt(&mut self, set: u64, later: usize) -> Option<bool> {
         let left = self.max_runs.saturating_sub(self.runner.runs);
-        let possible = self.runner.knows(set) || left >= self.groups.len() + 3;
+        let possible = self.runner.knows(set) || left > later;
         possible.then(|| self.runner.works(set))
+    }
+
+    /// The runs that these groups still need: each group alone and left out,
+    /// and both ends once more.
+    fn pending(&self, groups: &[u64]) -> usize {
+        let all = self.runner.all();
+        let needed: BTreeSet<u64> = groups.iter().flat_map(|g| [*g, all & !g]).collect();
+        needed
+            .iter()
+            .filter(|set| !self.runner.knows(**set))
+            .count()
+            + 2
+    }
+
+    /// The groups with all those joined that are known to fail, alone or when
+    /// left out.
+    fn failing_joined(&self) -> Vec<u64> {
+        let all = self.runner.all();
+        let error = |set: u64| self.runner.error(set);
+        let fails = |g: &u64| error(*g).or(error(all & !g)).is_some();
+        let failing = self.groups.iter().filter(|g| fails(g));
+        joined(&self.groups, failing.fold(0, |a, b| a | b))
+    }
+
+    /// Whether a version runs, while groups are still being searched. Enough
+    /// runs are kept back to explain the groups if the search has to stop: a
+    /// successful run joins two groups, and that can need two runs more.
+    fn search_run(&mut self, set: u64) -> Option<bool> {
+        let later = self.pending(&self.failing_joined()) + 2;
+        self.attempt(set, later)
     }
 
     /// The versions with one group left out.
@@ -266,12 +317,17 @@ impl Grouping<'_, '_> {
         }
     }
 
-    /// Runs what the analysis needs: each group alone, and each left out.
-    fn finish(&mut self) {
+    /// Runs each group alone, and each version without one group. `None` when
+    /// the run limit does not allow it.
+    fn finish(&mut self) -> Option<()> {
+        if self.runner.runs + self.pending(&self.groups) > self.max_runs {
+            return None;
+        }
         let (alone, without) = (self.groups.clone(), self.without());
         self.runner.fill(&[alone.as_slice(), &without].concat());
         self.note(&alone, true);
         self.note(&without, false);
+        Some(())
     }
 
     /// Step 1: joins each group that fails alone with the nearest group that
@@ -284,7 +340,7 @@ impl Grouping<'_, '_> {
                     continue;
                 }
                 for other in self.others(*group) {
-                    if self.attempt(group | other)? {
+                    if self.search_run(group | other)? {
                         self.join(group | other);
                         break;
                     }
@@ -308,7 +364,7 @@ impl Grouping<'_, '_> {
                 let before = set;
                 for other in &others {
                     let smaller = set & !other;
-                    if smaller != set && self.attempt(smaller)? {
+                    if smaller != set && self.search_run(smaller)? {
                         set = smaller;
                     }
                 }
@@ -325,11 +381,11 @@ impl Grouping<'_, '_> {
     /// that can be left out together with it, or everything if there is none.
     fn join_inseparable(&mut self) -> Option<()> {
         let all = self.runner.all();
-        self.finish();
+        self.finish()?;
         while let Some(group) = self.first(|g| all & !g) {
             let mut set = all;
             for other in self.others(group) {
-                if self.attempt(all & !group & !other)? {
+                if self.search_run(all & !group & !other)? {
                     set = group | other;
                     break;
                 }
@@ -355,22 +411,72 @@ impl Grouping<'_, '_> {
             self.join_pairs()?;
             self.join_needed()?;
             self.join_inseparable()?;
-            self.finish();
+            self.finish()?;
             if self.first(|g| g).is_none() {
                 return Some(());
             }
         }
     }
 
-    /// Joins all groups that still fail, for when the run limit is reached.
-    fn give_up(&mut self) {
+    /// Whether a part can be split off a group: whether the part and the rest
+    /// each run alone and can each be left out. Versions that are known to fail
+    /// settle it without a run.
+    fn splits(&mut self, group: u64, part: u64) -> Option<bool> {
         let all = self.runner.all();
-        let runner = &self.runner;
-        let fails = |g: &&u64| runner.error(**g).or(runner.error(all & !**g)).is_some();
-        let failing = self.groups.iter().filter(fails).fold(0, |a, b| a | b);
-        self.join(failing);
-        self.finish();
+        let rest = group & !part;
+        let versions = [part, rest, all & !part, all & !rest];
+        if versions.iter().any(|set| self.runner.error(*set).is_some()) {
+            return Some(false);
+        }
+        for set in versions {
+            if !self.attempt(set, 2)? {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
+
+    /// Checks whether a group is as small as it can be. When the search was cut
+    /// short, a group may not even run alone, and nothing can be said about it.
+    fn size(&mut self, group: u64) -> Size {
+        let without = self.runner.all() & !group;
+        if !self.runner.works(group) || !self.runner.works(without) {
+            return Size::Unchecked;
+        }
+        let mut size = Size::Minimal;
+        for part in parts(group) {
+            match self.splits(group, part) {
+                Some(true) => return Size::Splittable,
+                Some(false) => {}
+                None => size = Size::Unchecked,
+            }
+        }
+        size
+    }
+
+    /// Joins all groups that still fail, for when the run limit is reached. If
+    /// even that needs too many runs, everything becomes one group, which needs
+    /// none.
+    fn give_up(&mut self) {
+        self.groups = self.failing_joined();
+        if self.finish().is_none() {
+            self.groups = vec![self.runner.all()];
+        }
+    }
+}
+
+/// The parts that are tried when a group is checked: each edit of several and,
+/// of four edits, the three ways into two pairs.
+fn parts(group: u64) -> Vec<u64> {
+    let edits = members(group);
+    let single = edits.iter().map(|i| 1 << i);
+    let mut parts: Vec<u64> = single.filter(|part| *part != group).collect();
+    if let [first, others @ ..] = edits.as_slice() {
+        if others.len() == 3 {
+            parts.extend(others.iter().map(|other| 1 << first | 1 << other));
+        }
+    }
+    parts
 }
 
 /// The edits in a bit set.
@@ -470,10 +576,19 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
         return Ok(Analysis::default());
     }
     let count = all.count_ones() as usize;
-    if 2 * count + 4 > max_runs {
-        let least = 2 * count + 4;
-        let message = format!("{count} edits need at least {least} runs, but --max-runs is ");
-        return Err(message + &max_runs.to_string());
+    let single = (0..count).map(|i| 1 << i);
+    let mut needed: BTreeSet<u64> = single.flat_map(|edit| [edit, all & !edit]).collect();
+    needed.extend([0, all]);
+    let least = needed.len() + 2;
+    if least > max_runs {
+        let edits = if count == 1 {
+            "edit needs"
+        } else {
+            "edits need"
+        };
+        return Err(format!(
+            "{count} {edits} at least {least} runs, but --max-runs is {max_runs}"
+        ));
     }
     let failed = |name, e| format!("the {name} version does not run: {e}");
     runner.fill(&[0, all]);
@@ -485,11 +600,16 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
         max_runs,
         failures: Vec::new(),
     };
-    let capped = grouping.search().is_none();
-    if capped {
+    let cut = grouping.search().is_none();
+    if cut {
         grouping.give_up();
     }
-    let (groups, failures) = (grouping.groups, grouping.failures);
+    let groups = grouping.groups.clone();
+    let sizes: Vec<Size> = groups.iter().map(|g| grouping.size(*g)).collect();
+    let mut checked = groups.iter().zip(&sizes);
+    let sure = checked.all(|(g, size)| *size == Size::Minimal && g.count_ones() < 5);
+    let capped = cut && !sure;
+    let failures = grouping.failures;
     let again = runner.again(&[0, all]).into_iter().zip(["old", "new"]);
     let again = again.map(|(table, name)| {
         table.map_err(|e| format!("the {name} version ran once, then failed: {e}"))
@@ -549,8 +669,10 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
     for (g, group) in groups.iter().enumerate() {
         let alone = runner.table(*group).ok();
         let without = runner.table(all & !group).ok();
-        let same =
-            |t: &Option<Table>, end: &Table| t.as_ref().is_some_and(|t| unstable.same(t, end));
+        let same = |t: &Option<Table>, end: &Table| {
+            let matches = |t: &Table| unstable.same(t, end, ignored);
+            t.as_ref().is_some_and(matches)
+        };
         if same(&alone, &old) && same(&without, &new) {
             no_effect.push(g);
         }
@@ -612,6 +734,7 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
         columns,
         shared_columns: compared,
         groups: groups.into_iter().map(members).collect(),
+        sizes,
         no_effect,
         masked,
         failures,
@@ -621,4 +744,47 @@ pub fn analyze(mut runner: Runner, max_runs: usize) -> Result<Analysis, String> 
         runs: runner.runs,
         key_columns: runner.key,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distance_is_that_of_the_nearest_edits() {
+        assert_eq!(distance(0b1, 0b10), 1);
+        assert_eq!(distance(0b1001, 0b10000), 1);
+        assert_eq!(distance(1 << 63, 1), 63);
+    }
+
+    #[test]
+    fn parts_of_a_group() {
+        assert!(parts(0b100).is_empty());
+        assert_eq!(parts(0b101), [0b1, 0b100]);
+        let pairs = [0b11, 0b101, 0b1001];
+        assert_eq!(parts(0b1111), [[1, 2, 4, 8].as_slice(), &pairs].concat());
+        assert_eq!(parts(0b11111).len(), 5);
+    }
+
+    #[test]
+    fn the_reason_is_the_line_that_names_the_error() {
+        let sqlite = "exit status: 1\nParse error near line 1: no such column: c\n  select c;\n         ^--- error here";
+        assert_eq!(reason(sqlite), "Parse error near line 1: no such column: c");
+        let python = "exit status: 1\nTraceback (most recent call last):\n  File \"q.py\", line 1\nNameError: name 'm' is not defined";
+        assert_eq!(reason(python), "NameError: name 'm' is not defined");
+        assert_eq!(reason("exit status: 5"), "exit status: 5");
+        assert_eq!(
+            reason("no result after 1 s\nan error"),
+            "no result after 1 s"
+        );
+    }
+
+    #[test]
+    fn numbers_come_before_text_and_by_size() {
+        let mut keys: Vec<Key> = ["b", "10", "-2", "9", "", "1e1"]
+            .map(|s| vec![s.to_owned()])
+            .to_vec();
+        keys.sort_by_cached_key(order);
+        assert_eq!(keys.concat(), ["-2", "9", "10", "1e1", "", "b"]);
+    }
 }
