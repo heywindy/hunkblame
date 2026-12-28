@@ -6,12 +6,13 @@
 
 mod analyze;
 mod hunks;
+mod markdown;
 mod repo;
 mod report;
 mod run;
 mod table;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,6 +21,17 @@ use std::time::Duration;
 /// The two ways to call the program.
 const USAGE: &str = "hunkblame OLD NEW --key COLUMN[,COLUMN] --run 'COMMAND {file}' [OPTIONS]
        hunkblame --git REV [PATH]... --key COLUMN[,COLUMN] --run 'COMMAND' [OPTIONS]";
+
+/// How the report is printed.
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    /// For a terminal
+    Text,
+    /// Everything, for other programs
+    Json,
+    /// Markdown, to paste into a GitHub pull request
+    Md,
+}
 
 /// Which edit in your script changed which row?
 ///
@@ -43,8 +55,11 @@ struct Args {
     /// the path of the script
     #[arg(long)]
     run: String,
-    /// Print the report as JSON
-    #[arg(long)]
+    /// How to print the report
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    format: Format,
+    /// Short for --format json
+    #[arg(long, conflicts_with = "format")]
     json: bool,
     /// Seconds allowed for each run
     #[arg(long, default_value_t = 60)]
@@ -127,10 +142,11 @@ fn hunkblame(args: Args) -> Result<bool, String> {
     let runner = run::Runner::new(&patch, place, args.run, key, timeout)?;
     let analysis = analyze::analyze(runner, args.max_runs)?;
     let mut out = BufWriter::new(std::io::stdout().lock());
-    let written = if args.json {
-        report::json(&mut out, &patch, &analysis)
-    } else {
-        out.write_all(report::text(&patch, &analysis).as_bytes())
+    let written = match args.format {
+        _ if args.json => report::json(&mut out, &patch, &analysis),
+        Format::Json => report::json(&mut out, &patch, &analysis),
+        Format::Text => out.write_all(report::text(&patch, &analysis).as_bytes()),
+        Format::Md => out.write_all(markdown::markdown(&patch, &analysis).as_bytes()),
     };
     match written.and_then(|()| out.flush()) {
         Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("cannot write the report: {e}")),

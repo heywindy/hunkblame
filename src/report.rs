@@ -12,7 +12,7 @@ use std::io;
 /// Most keys printed under one cause.
 pub const MAX_KEYS: usize = 5;
 /// Most lines of an edit printed per side.
-const MAX_LINES: usize = 20;
+pub const MAX_LINES: usize = 20;
 /// Most characters printed of a cell.
 const MAX_CELL: usize = 60;
 
@@ -31,7 +31,7 @@ pub const UNEXPLAINED: &str =
 pub const FAILED: &str = "trial runs that failed";
 
 /// Makes control characters visible, except tabs.
-fn visible(text: &str) -> String {
+pub fn visible(text: &str) -> String {
     let show = |c: char| match c {
         '\t' => c.to_string(),
         _ if c.is_control() => c.escape_default().to_string(),
@@ -355,9 +355,11 @@ fn key_text(a: &Analysis, key: &Key) -> String {
     pairs.join(", ")
 }
 
-/// Up to `MAX_KEYS` keys on one line, then how many are left.
-fn key_list(a: &Analysis, keys: &[&Key]) -> String {
-    let shown: Vec<String> = keys.iter().take(MAX_KEYS).map(|k| key_text(a, k)).collect();
+/// Up to `MAX_KEYS` keys on one line, then how many are left. `show` is how a
+/// key is printed.
+fn key_list(a: &Analysis, keys: &[&Key], show: fn(&str) -> String) -> String {
+    let first = keys.iter().take(MAX_KEYS);
+    let shown: Vec<String> = first.map(|k| show(&key_text(a, k))).collect();
     let more = keys.len().saturating_sub(MAX_KEYS);
     let rest = if more > 0 {
         format!("; and {more} more")
@@ -369,7 +371,7 @@ fn key_list(a: &Analysis, keys: &[&Key]) -> String {
 
 /// A cell from character `start` on, cut to `MAX_CELL` characters. It is quoted
 /// when it is empty or when its limits would be hard to see.
-fn cell_text(cell: &str, start: usize) -> String {
+pub fn cell_text(cell: &str, start: usize) -> String {
     let part: String = cell.chars().skip(start).take(MAX_CELL).collect();
     let shown = visible(&part);
     let before = if start > 0 { "..." } else { "" };
@@ -500,9 +502,10 @@ fn write_groups(out: &mut String, patch: &Patch, a: &Analysis, title: &str, grou
 
 /// What a reader must know before the changes: what was not compared, and
 /// whether the groups are only a guess. Each note has a title and a text.
-pub fn notes(a: &Analysis) -> Vec<(&'static str, String)> {
+/// `show` is how a column or a key is printed.
+pub fn notes(a: &Analysis, show: fn(&str) -> String) -> Vec<(&'static str, String)> {
     let keys: Vec<&Key> = a.unstable_keys.iter().collect();
-    let columns: Vec<String> = a.unstable_columns.iter().map(|c| visible(c)).collect();
+    let columns: Vec<String> = a.unstable_columns.iter().map(|c| show(c)).collect();
     let mut notes = Vec::new();
     if !columns.is_empty() {
         let title = "ignored columns, they differ between two runs of the same version";
@@ -511,7 +514,7 @@ pub fn notes(a: &Analysis) -> Vec<(&'static str, String)> {
     if !keys.is_empty() {
         let title = "ignored keys, they differ between two runs of the same version";
         let others = "; and every key that neither version prints";
-        notes.push((title, key_list(a, &keys) + others));
+        notes.push((title, key_list(a, &keys, show) + others));
     }
     if a.capped {
         let text = "the search for edits that only run together was cut short, so groups may be too large or incomplete; allow more with --max-runs";
@@ -520,13 +523,14 @@ pub fn notes(a: &Analysis) -> Vec<(&'static str, String)> {
     notes
 }
 
-/// The trial runs that failed, as `only #3: ...` or `without #3: ...`.
-pub fn failed_runs(a: &Analysis, mark: &str) -> Vec<String> {
+/// The trial runs that failed, as `only #3: ...` or `without #3: ...`. `show` is
+/// how an error is printed.
+pub fn failed_runs(a: &Analysis, mark: &str, show: fn(&str) -> String) -> Vec<String> {
     let line = |failure: &Failure| {
         let word = if failure.alone { "only" } else { "without" };
         let names = failure.hunks.iter().map(|i| format!("{mark}{}", i + 1));
         let names: Vec<String> = names.collect();
-        format!("{word} {}: {}", names.join("+"), visible(&failure.reason))
+        format!("{word} {}: {}", names.join("+"), show(&failure.reason))
     };
     a.failures.iter().map(line).collect()
 }
@@ -539,21 +543,23 @@ pub fn section_size(columns: usize, keys: usize) -> String {
     parts.join(", ")
 }
 
-/// The keys that each group acts on although they end up unchanged.
-pub fn masked_keys(a: &Analysis) -> Vec<(usize, String)> {
+/// The keys that each group acts on although they end up unchanged. `show` is
+/// how a key is printed.
+pub fn masked_keys(a: &Analysis, show: fn(&str) -> String) -> Vec<(usize, String)> {
     let of = |g: usize| -> Vec<&Key> {
         let entries = a.masked.iter().filter(|m| m.0 == g);
         entries.map(|m| &m.1).collect()
     };
     let groups = (0..a.groups.len()).map(|g| (g, of(g)));
     let groups = groups.filter(|(_, keys)| !keys.is_empty());
-    groups.map(|(g, keys)| (g, key_list(a, &keys))).collect()
+    let lists = groups.map(|(g, keys)| (g, key_list(a, &keys, show)));
+    lists.collect()
 }
 
 /// The whole analysis as text, grouped by cause.
 pub fn text(patch: &Patch, a: &Analysis) -> String {
     let mut out = summary(patch, a) + "\n";
-    for (title, note) in notes(a) {
+    for (title, note) in notes(a, visible) {
         let _ = writeln!(out, "{title}: {note}");
     }
     let mut shown = BTreeSet::new();
@@ -587,7 +593,7 @@ pub fn text(patch: &Patch, a: &Analysis) -> String {
     write_groups(&mut out, patch, a, NO_EFFECT, &a.no_effect);
     write_groups(&mut out, patch, a, OVERRIDDEN, &a.overridden);
     write_groups(&mut out, patch, a, UNEXPLAINED, &a.unexplained);
-    let masked = masked_keys(a);
+    let masked = masked_keys(a, visible);
     if !masked.is_empty() {
         let _ = writeln!(out, "\n{MASKED}");
     }
@@ -599,7 +605,7 @@ pub fn text(patch: &Patch, a: &Analysis) -> String {
             }
         }
     }
-    let failed = failed_runs(a, "#");
+    let failed = failed_runs(a, "#", visible);
     if !failed.is_empty() {
         let _ = writeln!(out, "\n{FAILED}");
         for line in failed.iter().take(MAX_LINES) {
