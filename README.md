@@ -13,7 +13,7 @@ can print CSV.
 Needs [Rust](https://rustup.rs).
 
 ```sh
-cargo install --locked --git https://github.com/windyboy03/hunkblame --tag v0.1.0
+cargo install --locked --git https://github.com/heywindy/hunkblame --tag v0.1.0
 ```
 
 So far it has been tried on macOS only, with `sqlite3`, Python and shell
